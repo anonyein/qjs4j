@@ -16,51 +16,173 @@
 
 package com.caoccao.qjs4j.core;
 
+import com.caoccao.qjs4j.core.eval.JSEvalEnvironment;
+import com.caoccao.qjs4j.core.module.JSModuleEnvironment;
+
 /**
- * Abstract base class for JavaScript function types.
- * In JavaScript, functions are objects, so JSFunction extends JSObject.
+ * Abstract base class for JavaScript function types. In JavaScript, functions are objects, so JSFunction extends
+ * JSObject.
  */
-public abstract sealed class JSFunction extends JSObject
-        permits JSBytecodeFunction, JSNativeFunction, JSBoundFunction, JSClass {
+public abstract sealed class JSFunction extends JSObject implements JSNativeCallback
+        permits JSBytecodeFunction, JSNativeFunction, JSBoundFunction {
     public static final String NAME = "Function";
+    /** The direct eval whose lexical environment this function belongs to; null outside eval code. */
+    private JSEvalEnvironment evalEnvironment;
+    /**
+     * For code that came from {@code eval}, where it was evaluated, in V8's stack-trace form:
+     * {@code eval at outer (file.js:1:27)}. Null for code that did not come from eval.
+     */
+    private String evalOrigin;
+    private JSContext homeContext;
+    private JSObject homeObject;
+    private String importMetaFilename;
+    private JSModuleEnvironment moduleEnvironment;
+
+    protected JSFunction(JSContext context) {
+        super(context);
+    }
 
     /**
      * Call this function with the given context, this value, and arguments.
      */
-    public abstract JSValue call(JSContext context, JSValue thisArg, JSValue[] args);
+    @Override
+    public abstract JSValue call(JSContext context, JSValue thisArg, JSValue... args);
+
+    public JSEvalEnvironment getEvalEnvironment() {
+        return evalEnvironment;
+    }
+
+    public String getEvalOrigin() {
+        return evalOrigin;
+    }
+
+    public JSContext getHomeContext() {
+        return homeContext;
+    }
+
+    public JSObject getHomeObject() {
+        return homeObject;
+    }
+
+    public String getImportMetaFilename() {
+        return importMetaFilename;
+    }
 
     /**
      * Get the number of formal parameters.
      */
     public abstract int getLength();
 
+    public JSModuleEnvironment getModuleEnvironment() {
+        return moduleEnvironment;
+    }
+
     /**
      * Get the function name.
      */
     public abstract String getName();
 
+    public JSContext getRealmContext() {
+        return homeContext != null ? homeContext : getContext();
+    }
+
+    /** Installs the initial own properties, in ECMAScript order, on a newly allocated function. */
+    final void initializeNameAndLength(String functionName, JSNumber functionLength) {
+        // Both descriptors are already complete and these slots have no existing attributes to merge.
+        definePropertyInternal(JSPropertyKey.LENGTH,
+                JSPropertyDescriptor.dataDescriptor(functionLength, JSPropertyDescriptor.DataState.Configurable));
+        definePropertyInternal(JSPropertyKey.NAME, JSPropertyDescriptor.dataDescriptor(new JSString(functionName),
+                JSPropertyDescriptor.DataState.Configurable));
+    }
+
     /**
-     * Initialize the function's prototype chain to inherit from Function.prototype.
-     * This should be called after creation when the context is available.
+     * Initialize the function's prototype chain to inherit from Function.prototype. This should be called after
+     * creation when the context is available.
+     * <p>
+     * For generator functions, also sets up the function's own "prototype" property to inherit from
+     * Generator.prototype, matching QuickJS js_closure2 behavior.
      */
     public void initializePrototypeChain(JSContext context) {
-        // For async functions, use AsyncFunction.prototype if available
-        if (this instanceof JSBytecodeFunction bytecodeFunc && bytecodeFunc.isAsync()) {
-            if (context.transferPrototype(this, context.getAsyncFunctionConstructor())) {
-                return;
+        if (homeContext == null) {
+            homeContext = context;
+        }
+        if (this instanceof JSBytecodeFunction bytecodeFunc) {
+            // For async generator functions, use AsyncGeneratorFunction.prototype
+            if (bytecodeFunc.isGenerator() && bytecodeFunc.isAsync()) {
+                JSObject asyncGeneratorFunctionPrototype = context.getAsyncGeneratorFunctionPrototype();
+                if (asyncGeneratorFunctionPrototype != null) {
+                    this.setPrototype(asyncGeneratorFunctionPrototype);
+                    // Set up the function's own "prototype" property:
+                    // Each async generator function gets a prototype object
+                    // that inherits from AsyncGenerator.prototype (writable, not configurable)
+                    JSValue asyncGenProto = asyncGeneratorFunctionPrototype.get(JSPropertyKey.PROTOTYPE);
+                    if (asyncGenProto instanceof JSObject asyncGenProtoObj) {
+                        JSObject funcPrototype = new JSObject(context);
+                        funcPrototype.setPrototype(asyncGenProtoObj);
+                        this.defineProperty(JSPropertyKey.PROTOTYPE, funcPrototype,
+                                JSPropertyDescriptor.DataState.Writable);
+                    }
+                    return;
+                }
+            }
+            // For sync generator functions, use GeneratorFunction.prototype
+            if (bytecodeFunc.isGenerator() && !bytecodeFunc.isAsync()) {
+                JSObject generatorFunctionPrototype = context.getGeneratorFunctionPrototype();
+                if (generatorFunctionPrototype != null) {
+                    this.setPrototype(generatorFunctionPrototype);
+                    // Set up the function's own "prototype" property:
+                    // In QuickJS, each generator function gets a prototype object
+                    // that inherits from Generator.prototype (writable, not configurable)
+                    JSValue genProto = generatorFunctionPrototype.get(JSPropertyKey.PROTOTYPE);
+                    if (genProto instanceof JSObject genProtoObj) {
+                        JSObject funcPrototype = new JSObject(context);
+                        funcPrototype.setPrototype(genProtoObj);
+                        this.defineProperty(JSPropertyKey.PROTOTYPE, funcPrototype,
+                                JSPropertyDescriptor.DataState.Writable);
+                    }
+                    return;
+                }
+            }
+            // For async (non-generator) functions, use AsyncFunction.prototype if available
+            if (bytecodeFunc.isAsync()) {
+                if (context.transferPrototype(this, context.getAsyncFunctionConstructor())) {
+                    return;
+                }
             }
         }
-        // Avoid setting prototype for the Function.prototype object itself,
-        // otherwise Function.prototype.__proto__ may be set to itself.
-        JSValue funcCtor = context.getGlobalObject().get("Function");
-        if (funcCtor instanceof JSObject funcCtorObj) {
-            JSValue funcProto = funcCtorObj.get("prototype");
-            if (funcProto == this) {
-                return; // already the canonical Function.prototype
+        if (context.getIntrinsicPrototypeByName(NAME) == this) {
+            return;
+        }
+        context.transferPrototype(this, NAME);
+        // Also initialize the function's .prototype property's [[Prototype]] to Object.prototype.
+        // JSBytecodeFunction creates .prototype with new JSObject() which has [[Prototype]] = null,
+        // because the context is not available at construction time.
+        if (this instanceof JSBytecodeFunction) {
+            JSValue protoVal = this.get(JSPropertyKey.PROTOTYPE);
+            if (protoVal instanceof JSObject protoObj && protoObj.getPrototype() == null) {
+                context.transferPrototype(protoObj, JSObject.NAME);
             }
         }
+    }
 
-        context.transferPrototype(this, "Function");
+    public void setEvalEnvironment(JSEvalEnvironment evalEnvironment) {
+        this.evalEnvironment = evalEnvironment;
+    }
+
+    public void setEvalOrigin(String evalOrigin) {
+        this.evalOrigin = evalOrigin;
+    }
+
+    public void setHomeObject(JSObject homeObject) {
+        this.homeObject = homeObject;
+    }
+
+    public void setImportMetaFilename(String importMetaFilename) {
+        this.importMetaFilename = importMetaFilename;
+    }
+
+    public void setModuleEnvironment(JSModuleEnvironment moduleEnvironment) {
+        this.moduleEnvironment = moduleEnvironment;
     }
 
     @Override

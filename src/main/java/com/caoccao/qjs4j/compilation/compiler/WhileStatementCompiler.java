@@ -1,0 +1,63 @@
+/*
+ * Copyright (c) 2025-2026. caoccao.com Sam Cao
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.caoccao.qjs4j.compilation.compiler;
+
+import com.caoccao.qjs4j.compilation.ast.WhileLoop;
+import com.caoccao.qjs4j.compilation.ast.DoWhileStatement;
+import com.caoccao.qjs4j.vm.Opcode;
+
+/**
+ * Compiles while-statement AST nodes into bytecode.
+ */
+final class WhileStatementCompiler {
+    private WhileStatementCompiler() {
+    }
+
+    static void compile(CompilerContext compilerContext, WhileLoop statement) {
+        BytecodeEmitter emitter = compilerContext.emitter;
+        StatementCompiler.emitEvalReturnUndefinedIfNeeded(compilerContext);
+
+        int loopStart = emitter.currentOffset();
+        LoopContext loop = compilerContext.loopManager.enterLoop(loopStart,
+                compilerContext.scopeManager.getScopeDepth(), compilerContext.scopeManager.getScopeDepth());
+
+        boolean testAfterBody = statement instanceof DoWhileStatement;
+        if (testAfterBody) {
+            compileBody(compilerContext, statement);
+        }
+        int testStart = emitter.currentOffset();
+        compilerContext.compileExpression(statement.getTest());
+        int jumpToEnd = emitter.emitJump(Opcode.IF_FALSE);
+        if (!testAfterBody) {
+            compileBody(compilerContext, statement);
+        }
+
+        emitter.emitGoto(loopStart);
+
+        int loopEnd = emitter.currentOffset();
+        emitter.patchJump(jumpToEnd, loopEnd);
+
+        loop.patchJumps(emitter, loopEnd, testStart);
+
+        compilerContext.loopManager.popLoop();
+    }
+
+    private static void compileBody(CompilerContext compilerContext, WhileLoop statement) {
+        StatementCompiler.emitEvalReturnUndefinedIfNeeded(compilerContext);
+        StatementCompiler.compileNestedStatement(compilerContext, statement.getBody());
+    }
+}

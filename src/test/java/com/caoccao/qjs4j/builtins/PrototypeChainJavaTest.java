@@ -11,20 +11,8 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 public class PrototypeChainJavaTest {
-    private static JSRuntime runtime;
     private static JSContext context;
-
-    @BeforeAll
-    public static void setup() {
-        runtime = new JSRuntime();
-        context = runtime.createContext();
-    }
-
-    @AfterAll
-    public static void teardown() {
-        if (context != null) context.close();
-        if (runtime != null) runtime.close();
-    }
+    private static JSRuntime runtime;
 
     @Test
     public void checkFunctionPrototypeLinks() {
@@ -51,5 +39,19 @@ public class PrototypeChainJavaTest {
 
         // Check that Function.prototype's internal prototype points to Object.prototype
         assertSame(objProtoObj, funcProtoObj.getPrototype(), "Function.prototype.__proto__ should be Object.prototype");
+    }
+
+    @BeforeAll
+    public static void setup() {
+        runtime = new JSRuntime();
+        context = runtime.createContext();
+    }
+
+    @AfterAll
+    public static void teardown() {
+        if (context != null)
+            context.close();
+        if (runtime != null)
+            runtime.close();
     }
 }

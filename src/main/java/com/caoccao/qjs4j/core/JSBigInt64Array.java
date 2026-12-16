@@ -16,104 +16,52 @@
 
 package com.caoccao.qjs4j.core;
 
-import java.nio.ByteBuffer;
+import com.caoccao.qjs4j.core.buffer.JSTypedArrayKind;
+
+import java.math.BigInteger;
 
 /**
- * Represents a JavaScript BigInt64Array.
- * 64-bit signed integer array.
+ * Represents a JavaScript BigInt64Array. 64-bit signed integer array.
  */
 public final class JSBigInt64Array extends JSTypedArray {
     public static final int BYTES_PER_ELEMENT = 8;
     public static final String NAME = "BigInt64Array";
 
     /**
-     * Create a BigInt64Array with a new buffer.
+     * Create a BigInt64Array view on an existing buffer.
      */
-    public JSBigInt64Array(int length) {
-        super(length, BYTES_PER_ELEMENT);
+    public JSBigInt64Array(JSContext context, IJSArrayBuffer buffer, long byteOffset, long length) {
+        super(context, buffer, byteOffset, length, JSTypedArrayKind.BIGINT64);
     }
 
     /**
-     * Create a BigInt64Array view on an existing buffer.
+     * Create a BigInt64Array with a new buffer.
      */
-    public JSBigInt64Array(JSArrayBufferable buffer, int byteOffset, int length) {
-        super(buffer, byteOffset, length, BYTES_PER_ELEMENT);
-    }
-
-    public static JSObject create(JSContext context, JSValue... args) {
-        int length = 0;
-        if (args.length >= 1) {
-            JSValue firstArg = args[0];
-            if (firstArg instanceof JSNumber lengthNum) {
-                length = (int) JSTypeConversions.toLength(context, lengthNum);
-            } else if (firstArg instanceof JSArrayBufferable jsArrayBufferable) {
-                length = -1;
-                int byteOffset = 0;
-                if (args.length >= 2) {
-                    byteOffset = (int) JSTypeConversions.toInteger(context, args[1]);
-                }
-                if (args.length >= 3) {
-                    length = (int) JSTypeConversions.toLength(context, JSTypeConversions.toNumber(context, args[2]));
-                }
-                return new JSBigInt64Array(jsArrayBufferable, byteOffset, length >= 0 ? length : jsArrayBufferable.getByteLength() / BYTES_PER_ELEMENT);
-            } else if (firstArg instanceof JSTypedArray jsTypedArray) {
-                length = jsTypedArray.getLength();
-                JSTypedArray newTypedArray = new JSBigInt64Array(length);
-                newTypedArray.setArray(context, jsTypedArray, 0);
-                return newTypedArray;
-            } else if (firstArg instanceof JSArray jsArray) {
-                length = (int) jsArray.getLength();
-                JSTypedArray jsTypedArray = new JSBigInt64Array(length);
-                jsTypedArray.setArray(context, jsArray, 0);
-                return jsTypedArray;
-            } else if (firstArg instanceof JSIterator jsIterator) {
-                JSArray jsArray = JSIteratorHelper.toArray(context, jsIterator);
-                length = (int) jsArray.getLength();
-                JSTypedArray jsTypedArray = new JSBigInt64Array(length);
-                jsTypedArray.setArray(context, jsArray, 0);
-                return jsTypedArray;
-            } else if (firstArg instanceof JSObject jsObject) {
-                length = (int) JSTypeConversions.toLength(context, JSTypeConversions.toNumber(context, jsObject.get("length")));
-                JSTypedArray jsTypedArray = new JSBigInt64Array(length);
-                for (int i = 0; i < length; i++) {
-                    jsTypedArray.setElement(i, JSTypeConversions.toNumber(context, jsObject.get(i)).value());
-                }
-                return jsTypedArray;
-            } else {
-                length = (int) JSTypeConversions.toLength(context, JSTypeConversions.toNumber(context, firstArg));
-            }
-        }
-        JSObject jsObject = new JSBigInt64Array(length);
-        context.transferPrototype(jsObject, NAME);
-        return jsObject;
+    public JSBigInt64Array(JSContext context, long length) {
+        super(context, length, JSTypedArrayKind.BIGINT64);
     }
 
     @Override
-    public double getElement(int index) {
-        checkIndex(index);
-        ByteBuffer buf = getByteBuffer();
+    protected void integerIndexedElementSet(long index, JSValue value) {
+        setIndexedBigInt(index, value);
+    }
+
+    @Override
+    double readElement(JSByteBuffer buf, long index) {
         return buf.getLong(index * BYTES_PER_ELEMENT);
     }
 
     @Override
-    public void setElement(int index, double value) {
-        checkIndex(index);
-        ByteBuffer buf = getByteBuffer();
-        buf.putLong(index * BYTES_PER_ELEMENT, (long) value);
+    JSValue readJSElement(JSByteBuffer buf, long index) {
+        return new JSBigInt(BigInteger.valueOf(buf.getLong(index * BYTES_PER_ELEMENT)));
     }
 
     @Override
-    public JSTypedArray subarray(int begin, int end) {
-        // Normalize indices
-        if (begin < 0) begin = Math.max(length + begin, 0);
-        else begin = Math.min(begin, length);
+    protected void setJSElement(long index, JSValue value) {
+        setBigIntElement(index, value);
+    }
 
-        if (end < 0) end = Math.max(length + end, 0);
-        else end = Math.min(end, length);
-
-        int newLength = Math.max(end - begin, 0);
-        int newByteOffset = byteOffset + begin * BYTES_PER_ELEMENT;
-
-        return new JSBigInt64Array(buffer, newByteOffset, newLength);
+    public static JSObject create(JSContext context, JSValue... args) {
+        return JSTypedArrayKind.BIGINT64.create(context, args);
     }
 }

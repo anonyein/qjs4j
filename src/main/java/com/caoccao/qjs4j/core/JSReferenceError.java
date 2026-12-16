@@ -16,6 +16,9 @@
 
 package com.caoccao.qjs4j.core;
 
+import com.caoccao.qjs4j.compilation.ast.SourceLocation;
+import com.caoccao.qjs4j.exceptions.JSErrorType;
+
 /**
  * Represents a JavaScript ReferenceError object.
  */
@@ -24,72 +27,21 @@ public final class JSReferenceError extends JSError {
     public static final String NAME = "ReferenceError";
 
     /**
-     * Create a ReferenceError with an empty message.
-     */
-    public JSReferenceError(JSContext context) {
-        this(context, "");
-    }
-
-    /**
      * Create a ReferenceError with a message.
      */
     public JSReferenceError(JSContext context, String message) {
-        super(context, NAME, message);
+        this(context, message, null);
     }
 
-    public static JSObject create(JSContext context, JSValue... args) {
-        String message = "";
-        if (args.length > 0 && !args[0].isUndefined()) {
-            message = JSTypeConversions.toString(context, args[0]).value();
-        }
-        JSObject jsObject = new JSReferenceError(context, message);
-        context.transferPrototype(jsObject, NAME);
-        return jsObject;
+    public JSReferenceError(JSContext context, String message, SourceLocation sourceLocation) {
+        super(context, NAME, message, sourceLocation);
+    }
+
+    public static JSValue create(JSContext context, JSValue... args) {
+        return createNativeError(context, args, JSContext::createJSReferenceError);
     }
 
     public static JSObject createPrototype(JSContext context, JSValue... args) {
-        // Create Error prototype using the proper error class
-        JSError errorPrototype = new JSReferenceError(context);
-
-        errorPrototype.set("toString", new JSNativeFunction("toString", 0, JSError::errorToString));
-
-        // Standard Error(message)
-        int length = 1;
-
-        // Create Error constructor as a function (following QuickJS pattern)
-        // QuickJS uses JS_NewCConstructor for error constructors
-        JSNativeFunction errorConstructor = new JSNativeFunction(
-                NAME,
-                length,
-                (childContext, thisObj, childArgs) -> {
-                    // The VM has already created thisObj with the correct prototype
-                    // We just need to initialize the error properties on thisObj
-                    if (!(thisObj instanceof JSObject obj)) {
-                        return JSUndefined.INSTANCE;
-                    }
-
-                    // Set name property
-                    obj.set("name", new JSString(NAME));
-
-                    // Standard error: new Error(message)
-                    if (childArgs.length > 0 && !(childArgs[0] instanceof JSUndefined)) {
-                        obj.set("message", childArgs[0]);
-                    } else {
-                        obj.set("message", new JSString(""));
-                    }
-
-                    // Return undefined to use the thisObj created by the VM
-                    return JSUndefined.INSTANCE;
-                });
-        errorConstructor.set("prototype", errorPrototype);
-
-        // Don't set constructor type - let the JSNativeFunction lambda handle construction
-        // Store error name for potential future use
-        errorConstructor.set("[[ErrorName]]", new JSString(NAME));
-
-        // Set constructor property on prototype
-        errorPrototype.set("constructor", errorConstructor);
-
-        return errorConstructor;
+        return JSErrorType.ReferenceError.createPrototype(context);
     }
 }

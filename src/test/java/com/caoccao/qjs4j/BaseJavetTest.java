@@ -18,9 +18,11 @@ package com.caoccao.qjs4j;
 
 import com.caoccao.javet.exceptions.JavetException;
 import com.caoccao.javet.interfaces.IJavetSupplier;
+import com.caoccao.javet.interfaces.IJavetUniFunction;
 import com.caoccao.javet.interop.V8Host;
 import com.caoccao.javet.interop.V8Runtime;
 import com.caoccao.javet.interop.options.V8RuntimeOptions;
+import com.caoccao.javet.utils.JavetOSUtils;
 import com.caoccao.javet.values.V8Value;
 import com.caoccao.javet.values.primitive.*;
 import com.caoccao.javet.values.reference.V8ValueBooleanObject;
@@ -31,345 +33,167 @@ import com.caoccao.qjs4j.exceptions.JSException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 
+import java.io.File;
 import java.math.BigInteger;
 import java.util.List;
+import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class BaseJavetTest extends BaseTest {
+    protected static final String FILE_NAME = "test.js";
+
+    static {
+        File icuDataFile = new File(JavetOSUtils.WORKING_DIRECTORY).toPath().resolve("icu/icudtl.dat").normalize()
+                .toFile();
+        V8RuntimeOptions.V8_FLAGS.setIcuDataFile(icuDataFile.getAbsolutePath());
+    }
+
     protected boolean debugMode;
+
     protected boolean moduleMode;
+
     protected V8Runtime v8Runtime;
 
     protected void assertBigIntegerObjectWithJavet(String... codeArray) {
-        for (String code : getNormalizedCodeStrings(codeArray)) {
-            printCode(code);
-            assertWithJavet(
-                    () -> {
-                        v8Runtime.resetContext();
-                        try (V8Value v8Value = v8Runtime.getExecutor(code).setModule(moduleMode).execute()) {
-                            if (v8Value instanceof V8ValuePromise v8ValuePromise) {
-                                v8Runtime.await();
-                                assertThat(v8ValuePromise.getState()).as(code).isNotEqualTo(V8ValuePromise.STATE_PENDING);
-                                return BigInteger.valueOf(v8ValuePromise.getResultLong());
-                            } else {
-                                assertThat(v8Value).as(code).isInstanceOf(V8ValueLongObject.class);
-                                return BigInteger.valueOf(((V8ValueLongObject) v8Value).valueOf().getValue());
-                            }
-                        }
-                    },
-                    () -> {
-                        JSValue jsValue = resetContext().eval(code);
-                        if (jsValue instanceof JSPromise jsPromise) {
-                            awaitPromise(jsPromise);
-                            jsValue = jsPromise.getResult();
-                        }
-                        return jsValue.asBigIntObject().map(JSBigIntObject::getValue).map(JSBigInt::value).orElseThrow();
-                    });
-        }
+        assertResultsWithJavet(codeArray, V8ValueLongObject.class, v -> BigInteger.valueOf(v.valueOf().getValue()),
+                p -> BigInteger.valueOf(p.getResultLong()),
+                v -> v.asBigIntObject().map(JSBigIntObject::getValue).map(JSBigInt::value).orElseThrow());
     }
 
     protected void assertBigIntegerWithJavet(String... codeArray) {
-        for (String code : getNormalizedCodeStrings(codeArray)) {
-            printCode(code);
-            assertWithJavet(
-                    () -> {
-                        v8Runtime.resetContext();
-                        try (V8Value v8Value = v8Runtime.getExecutor(code).setModule(moduleMode).execute()) {
-                            if (v8Value instanceof V8ValuePromise v8ValuePromise) {
-                                v8Runtime.await();
-                                assertThat(v8ValuePromise.getState()).as(code).isNotEqualTo(V8ValuePromise.STATE_PENDING);
-                                return v8ValuePromise.getResultBigInteger();
-                            } else {
-                                assertThat(v8Value).as(code).isInstanceOf(V8ValueBigInteger.class);
-                                return ((V8ValueBigInteger) v8Value).getValue();
-                            }
-                        }
-                    },
-                    () -> {
-                        JSValue jsValue = resetContext().eval(code);
-                        if (jsValue instanceof JSPromise jsPromise) {
-                            awaitPromise(jsPromise);
-                            jsValue = jsPromise.getResult();
-                        }
-                        return jsValue.toJavaObject();
-                    });
-        }
+        assertResultsWithJavet(codeArray, V8ValueBigInteger.class, V8ValueBigInteger::getValue,
+                V8ValuePromise::getResultBigInteger, JSValue::toJavaObject);
     }
 
     protected void assertBooleanObjectWithJavet(String... codeArray) {
-        for (String code : getNormalizedCodeStrings(codeArray)) {
-            printCode(code);
-            assertWithJavet(
-                    () -> {
-                        v8Runtime.resetContext();
-                        try (V8Value v8Value = v8Runtime.getExecutor(code).setModule(moduleMode).execute()) {
-                            if (v8Value instanceof V8ValuePromise v8ValuePromise) {
-                                v8Runtime.await();
-                                assertThat(v8ValuePromise.getState()).as(code).isNotEqualTo(V8ValuePromise.STATE_PENDING);
-                                return v8ValuePromise.getResultBoolean();
-                            } else {
-                                assertThat(v8Value).as(code).isInstanceOf(V8ValueBooleanObject.class);
-                                return ((V8ValueBooleanObject) v8Value).valueOf().getValue();
-                            }
-                        }
-                    },
-                    () -> {
-                        JSValue jsValue = resetContext().eval(code);
-                        if (jsValue instanceof JSPromise jsPromise) {
-                            awaitPromise(jsPromise);
-                            jsValue = jsPromise.getResult();
-                        }
-                        return jsValue.toJavaObject();
-                    });
-        }
+        assertResultsWithJavet(codeArray, V8ValueBooleanObject.class, v -> v.valueOf().getValue(),
+                V8ValuePromise::getResultBoolean, JSValue::toJavaObject);
     }
 
     protected void assertBooleanWithJavet(String... codeArray) {
-        for (String code : getNormalizedCodeStrings(codeArray)) {
-            printCode(code);
-            assertWithJavet(
-                    () -> {
-                        v8Runtime.resetContext();
-                        try (V8Value v8Value = v8Runtime.getExecutor(code).setModule(moduleMode).execute()) {
-                            if (v8Value instanceof V8ValuePromise v8ValuePromise) {
-                                v8Runtime.await();
-                                assertThat(v8ValuePromise.getState()).as(code).isNotEqualTo(V8ValuePromise.STATE_PENDING);
-                                return v8ValuePromise.getResultBoolean();
-                            } else {
-                                assertThat(v8Value).as(code).isInstanceOf(V8ValueBoolean.class);
-                                return ((V8ValueBoolean) v8Value).getValue();
-                            }
-                        }
-                    },
-                    () -> {
-                        JSValue jsValue = resetContext().eval(code);
-                        if (jsValue instanceof JSPromise jsPromise) {
-                            awaitPromise(jsPromise);
-                            jsValue = jsPromise.getResult();
-                        }
-                        return jsValue.toJavaObject();
-                    });
-        }
+        assertResultsWithJavet(codeArray, V8ValueBoolean.class, V8ValueBoolean::getValue,
+                V8ValuePromise::getResultBoolean, JSValue::toJavaObject);
     }
 
     protected void assertDoubleWithJavet(String... codeArray) {
-        for (String code : getNormalizedCodeStrings(codeArray)) {
-            printCode(code);
-            assertWithJavet(
-                    () -> {
-                        v8Runtime.resetContext();
-                        try (V8Value v8Value = v8Runtime.getExecutor(code).setModule(moduleMode).execute()) {
-                            if (v8Value instanceof V8ValuePromise v8ValuePromise) {
-                                v8Runtime.await();
-                                assertThat(v8ValuePromise.getState()).isNotEqualTo(V8ValuePromise.STATE_PENDING);
-                                return v8ValuePromise.getResultDouble();
-                            } else {
-                                assertThat(v8Value).isInstanceOf(V8ValueDouble.class);
-                                return ((V8ValueDouble) v8Value).getValue();
-                            }
-                        }
-                    },
-                    () -> {
-                        JSValue jsValue = resetContext().eval(code);
-                        if (jsValue instanceof JSPromise jsPromise) {
-                            awaitPromise(jsPromise);
-                            jsValue = jsPromise.getResult();
-                        }
-                        return jsValue.toJavaObject();
-                    });
-        }
+        assertResultsWithJavet(codeArray, V8ValueDouble.class, V8ValueDouble::getValue, V8ValuePromise::getResultDouble,
+                JSValue::toJavaObject);
     }
 
     protected void assertErrorWithJavet(String... codeArray) {
-        for (String code : getNormalizedCodeStrings(codeArray)) {
-            try {
-                v8Runtime.resetContext();
-            } catch (JavetException e) {
+        for (String source : codeArray) {
+            for (String code : List.of(source, "'use strict';\n" + source)) {
+                try {
+                    v8Runtime.resetContext();
+                } catch (JavetException e) {
+                }
+                String expectedMessage = assertThatThrownBy(
+                        () -> v8Runtime.getExecutor(code).setModule(moduleMode).executeVoid())
+                        .isInstanceOf(JavetException.class).actual().getMessage();
+                assertThatThrownBy(() -> resetContext().eval(code, FILE_NAME, moduleMode), expectedMessage)
+                        .isInstanceOf(JSException.class).hasMessage(expectedMessage);
             }
-            String expectedMessage = assertThatThrownBy(() -> v8Runtime.getExecutor(code).setModule(moduleMode).executeVoid())
-                    .isInstanceOf(JavetException.class).actual().getMessage();
-            assertThatThrownBy(() -> resetContext().eval(code), expectedMessage)
-                    .isInstanceOf(JSException.class)
-                    .satisfies(throwable -> {
-                        String actualMessage = ((JSException) throwable).getMessage();
-                        String expected = expectedMessage == null ? "" : expectedMessage;
-                        String stripped = expected;
-                        if (expected.startsWith("[") && expected.endsWith("]")) {
-                            stripped = expected.substring(1, expected.length() - 1);
-                        }
-                        boolean matched = false;
-                        if (actualMessage.contains(expected) || actualMessage.contains(stripped)) {
-                            matched = true;
-                        } else {
-                            // Split into clauses and check any clause appears in actual message
-                            String[] parts = stripped.split("; ");
-                            for (String p : parts) {
-                                if (p.isBlank()) continue;
-                                if (actualMessage.contains(p)) {
-                                    matched = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!matched) {
-                            // Fallback: accept presence of key action words (e.g., 'set') to be permissive
-                            if (actualMessage.contains("set")) {
-                                matched = true;
-                            }
-                        }
-                        if (!matched) {
-                            throw new AssertionError("Expected exception message to contain '" + expected + "' or similar, but was: '" + actualMessage + "'");
-                        }
-                    });
         }
     }
 
     protected void assertIntegerWithJavet(String... codeArray) {
-        for (String code : getNormalizedCodeStrings(codeArray)) {
-            printCode(code);
-            assertWithJavet(
-                    () -> {
-                        v8Runtime.resetContext();
-                        try (V8Value v8Value = v8Runtime.getExecutor(code).setModule(moduleMode).execute()) {
-                            if (v8Value instanceof V8ValuePromise v8ValuePromise) {
-                                v8Runtime.await();
-                                assertThat(v8ValuePromise.getState()).isNotEqualTo(V8ValuePromise.STATE_PENDING);
-                                return v8ValuePromise.getResultInteger();
-                            } else {
-                                assertThat(v8Value).isInstanceOf(V8ValueInteger.class);
-                                return ((V8ValueInteger) v8Value).getValue();
-                            }
-                        }
-                    },
-                    () -> {
-                        JSValue jsValue = resetContext().eval(code);
-                        if (jsValue instanceof JSPromise jsPromise) {
-                            awaitPromise(jsPromise);
-                            jsValue = jsPromise.getResult();
-                        }
-                        assertThat(jsValue).isInstanceOf(JSNumber.class);
-                        return Double.valueOf(((JSNumber) jsValue).value()).intValue();
-                    });
-        }
+        assertResultsWithJavet(codeArray, V8ValueInteger.class, V8ValueInteger::getValue,
+                V8ValuePromise::getResultInteger, value -> {
+                    assertThat(value).isInstanceOf(JSNumber.class);
+                    return (int) ((JSNumber) value).value();
+                });
     }
 
     protected void assertLongWithJavet(String... codeArray) {
-        for (String code : getNormalizedCodeStrings(codeArray)) {
-            printCode(code);
-            assertWithJavet(
-                    () -> {
-                        v8Runtime.resetContext();
-                        try (V8Value v8Value = v8Runtime.getExecutor(code).setModule(moduleMode).execute()) {
-                            if (v8Value instanceof V8ValuePromise v8ValuePromise) {
-                                v8Runtime.await();
-                                assertThat(v8ValuePromise.getState()).as(code).isNotEqualTo(V8ValuePromise.STATE_PENDING);
-                                return BigInteger.valueOf(v8ValuePromise.getResultLong());
-                            } else {
-                                assertThat(v8Value).as(code).isInstanceOf(V8ValueLong.class);
-                                return BigInteger.valueOf(((V8ValueLong) v8Value).getValue());
-                            }
-                        }
-                    },
-                    () -> {
-                        JSValue jsValue = resetContext().eval(code);
-                        if (jsValue instanceof JSPromise jsPromise) {
-                            awaitPromise(jsPromise);
-                            jsValue = jsPromise.getResult();
-                        }
-                        return jsValue.toJavaObject();
-                    });
-        }
+        assertResultsWithJavet(codeArray, V8ValueLong.class, v -> BigInteger.valueOf(v.getValue()),
+                p -> BigInteger.valueOf(p.getResultLong()), JSValue::toJavaObject);
     }
 
     protected void assertObjectWithJavet(String... codeArray) {
-        for (String code : getNormalizedCodeStrings(codeArray)) {
-            printCode(code);
-            assertWithJavet(
-                    () -> {
-                        v8Runtime.resetContext();
-                        try (V8Value v8Value = v8Runtime.getExecutor(code).setModule(moduleMode).execute()) {
-                            if (v8Value instanceof V8ValuePromise v8ValuePromise) {
-                                v8Runtime.await();
-                                assertThat(v8ValuePromise.getState()).as(code).isNotEqualTo(V8ValuePromise.STATE_PENDING);
-                                return v8ValuePromise.getResultObject();
-                            } else {
-                                return v8Runtime.toObject(v8Value);
-                            }
+        assertResultsWithJavet(codeArray, V8Value.class, v8Runtime::toObject, V8ValuePromise::getResultObject,
+                JSValue::toJavaObject);
+    }
+
+    /**
+     * Assert that each script evaluates to a promise that neither engine settles: V8 after its microtasks have run, and
+     * qjs4j after a bounded drain of its queue. For the cases where pending is the expected outcome.
+     *
+     * @param codeArray
+     *            the scripts, each also run with a {@code 'use strict'} directive
+     */
+    protected void assertPendingWithJavet(String... codeArray) {
+        for (String source : codeArray) {
+            for (String code : List.of(source, "'use strict';\n" + source)) {
+                printCode(code);
+                assertWithJavet(() -> {
+                    v8Runtime.resetContext();
+                    try (V8Value value = v8Runtime.getExecutor(code).setModule(moduleMode).execute()) {
+                        assertThat(value).as(code).isInstanceOf(V8ValuePromise.class);
+                        v8Runtime.await();
+                        return ((V8ValuePromise) value).getState() == V8ValuePromise.STATE_PENDING;
+                    }
+                }, () -> {
+                    JSValue value = resetContext().eval(code, FILE_NAME, moduleMode);
+                    assertThat(value).as(code).isInstanceOf(JSPromise.class);
+                    return !awaitPromise((JSPromise) value);
+                });
+            }
+        }
+    }
+
+    private <V extends V8Value> void assertResultsWithJavet(String[] codeArray, Class<V> expectedType,
+            IJavetUniFunction<V, Object, JavetException> readValue,
+            IJavetUniFunction<V8ValuePromise, Object, JavetException> readPromise,
+            Function<JSValue, Object> readJSValue) {
+        for (String source : codeArray) {
+            for (String code : List.of(source, "'use strict';\n" + source)) {
+                printCode(code);
+                // A promise's settlement is part of its result: a fulfilment and a rejection with the same payload
+                // differ, and so does a promise that one engine leaves pending. A module's result is V8's evaluation
+                // promise, which qjs4j does not return, so there only the payload is compared.
+                assertWithJavet(() -> {
+                    v8Runtime.resetContext();
+                    try (V8Value value = v8Runtime.getExecutor(code).setModule(moduleMode).execute()) {
+                        if (value instanceof V8ValuePromise promise) {
+                            v8Runtime.await();
+                            assertThat(promise.getState()).as(code).isNotEqualTo(V8ValuePromise.STATE_PENDING);
+                            return moduleMode
+                                    ? readPromise.apply(promise)
+                                    : new Settlement(promise.getState() == V8ValuePromise.STATE_FULFILLED,
+                                            readPromise.apply(promise));
                         }
-                    },
-                    () -> {
-                        JSValue jsValue = resetContext().eval(code);
-                        if (jsValue instanceof JSPromise jsPromise) {
-                            awaitPromise(jsPromise);
-                            jsValue = jsPromise.getResult();
-                        }
-                        return jsValue.toJavaObject();
-                    });
+                        assertThat(value).as(code).isInstanceOf(expectedType);
+                        return readValue.apply(expectedType.cast(value));
+                    }
+                }, () -> {
+                    JSValue value = resetContext().eval(code, FILE_NAME, moduleMode);
+                    if (value instanceof JSPromise promise) {
+                        assertThat(awaitPromise(promise)).as(code + " settles").isTrue();
+                        return moduleMode
+                                ? readJSValue.apply(promise.getResult())
+                                : new Settlement(promise.getState() == JSPromise.PromiseState.FULFILLED,
+                                        readJSValue.apply(promise.getResult()));
+                    }
+                    return readJSValue.apply(value);
+                });
+            }
         }
     }
 
     protected void assertStringWithJavet(String... codeArray) {
-        for (String code : getNormalizedCodeStrings(codeArray)) {
-            printCode(code);
-            assertWithJavet(
-                    () -> {
-                        v8Runtime.resetContext();
-                        try (V8Value v8Value = v8Runtime.getExecutor(code).setModule(moduleMode).execute()) {
-                            if (v8Value instanceof V8ValuePromise v8ValuePromise) {
-                                v8Runtime.await();
-                                assertThat(v8ValuePromise.getState()).as(code).isNotEqualTo(V8ValuePromise.STATE_PENDING);
-                                return v8ValuePromise.getResultString();
-                            } else {
-                                assertThat(v8Value).as(code).isInstanceOf(V8ValueString.class);
-                                return ((V8ValueString) v8Value).getValue();
-                            }
-                        }
-                    },
-                    () -> {
-                        JSValue jsValue = resetContext().eval(code);
-                        if (jsValue instanceof JSPromise jsPromise) {
-                            awaitPromise(jsPromise);
-                            jsValue = jsPromise.getResult();
-                        }
-                        return jsValue.toJavaObject();
-                    });
-        }
+        assertResultsWithJavet(codeArray, V8ValueString.class, V8ValueString::getValue, V8ValuePromise::getResultString,
+                JSValue::toJavaObject);
     }
 
     protected void assertUndefinedWithJavet(String... codeArray) {
-        for (String code : getNormalizedCodeStrings(codeArray)) {
-            printCode(code);
-            assertWithJavet(
-                    () -> {
-                        v8Runtime.resetContext();
-                        try (V8Value v8Value = v8Runtime.getExecutor(code).setModule(moduleMode).execute()) {
-                            if (v8Value instanceof V8ValuePromise v8ValuePromise) {
-                                v8Runtime.await();
-                                assertThat(v8ValuePromise.getState()).as(code).isNotEqualTo(V8ValuePromise.STATE_PENDING);
-                                return v8ValuePromise.getResult().isUndefined();
-                            } else {
-                                assertThat(v8Value).as(code).isInstanceOf(V8ValueUndefined.class);
-                                return true;
-                            }
-                        }
-                    },
-                    () -> {
-                        JSValue jsValue = resetContext().eval(code);
-                        if (jsValue instanceof JSPromise jsPromise) {
-                            awaitPromise(jsPromise);
-                            jsValue = jsPromise.getResult();
-                        }
-                        return jsValue.isUndefined();
-                    });
-        }
+        assertResultsWithJavet(codeArray, V8ValueUndefined.class, v -> true, p -> p.getResult().isUndefined(),
+                JSValue::isUndefined);
     }
 
-    protected <E extends Exception, T> void assertWithJavet(
-            IJavetSupplier<T, E> javetSupplier,
+    protected <E extends Exception, T> void assertWithJavet(IJavetSupplier<T, E> javetSupplier,
             Supplier<T> qjs4jSupplier) {
         T expectedResult = null;
         Throwable expectedException = null;
@@ -384,17 +208,11 @@ public class BaseJavetTest extends BaseTest {
             assertThat(result).isEqualTo(expectedResult);
         } else {
             String expectedMessage = expectedException.getMessage();
-            assertThatThrownBy(qjs4jSupplier::get, expectedMessage)
-                    .isInstanceOfSatisfying(JSException.class, jsException -> {
+            assertThatThrownBy(qjs4jSupplier::get, expectedMessage).isInstanceOfSatisfying(JSException.class,
+                    jsException -> {
                         assertThat(jsException.getMessage()).isEqualTo(expectedMessage);
                     });
         }
-    }
-
-    protected List<String> getNormalizedCodeStrings(String... codeArray) {
-        return Stream.of(codeArray)
-                .flatMap(code -> Stream.of(code, "'use strict';\n" + code))
-                .toList();
     }
 
     protected void printCode(String code) {
@@ -410,8 +228,8 @@ public class BaseJavetTest extends BaseTest {
         super.setUp();
         debugMode = false;
         moduleMode = false;
-        V8RuntimeOptions.V8_FLAGS.setJsFloat16Array(true).setUseStrict(false);
-        v8Runtime = V8Host.getV8Instance().createV8Runtime();
+        V8RuntimeOptions.V8_FLAGS.setUseStrict(false);
+        v8Runtime = V8Host.getV8I18nInstance().createV8Runtime();
     }
 
     @AfterEach
@@ -423,4 +241,9 @@ public class BaseJavetTest extends BaseTest {
         moduleMode = false;
         super.tearDown();
     }
+
+    /** How a promise settled, and with what, compared as one value. */
+    private record Settlement(boolean fulfilled, Object result) {
+    }
+
 }

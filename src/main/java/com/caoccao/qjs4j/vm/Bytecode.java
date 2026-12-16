@@ -17,21 +17,32 @@
 package com.caoccao.qjs4j.vm;
 
 import com.caoccao.qjs4j.core.JSValue;
+import com.caoccao.qjs4j.utils.ByteArrayAccess;
 
 /**
- * Represents compiled bytecode for a function.
+ * The encoded instructions of a function, their operand pools and local slots. The compiler supplies the tables indexed
+ * by instruction position. Closures can share this representation across executions and realms.
  */
 public final class Bytecode {
     private final String[] atomPool;
     private final JSValue[] constantPool;
     private final byte[] instructions;
-    private final int localCount;
+    private final BytecodeMetadata metadata;
 
-    public Bytecode(byte[] instructions, JSValue[] constantPool, String[] atomPool, int localCount) {
+    public Bytecode(byte[] instructions, JSValue[] constantPool, String[] atomPool, BytecodeMetadata metadata) {
         this.instructions = instructions;
         this.constantPool = constantPool;
         this.atomPool = atomPool;
-        this.localCount = localCount;
+        this.metadata = metadata;
+    }
+
+    public Bytecode(byte[] instructions, JSValue[] constantPool, String[] atomPool, int localCount) {
+        this(instructions, constantPool, atomPool, localCount, null);
+    }
+
+    public Bytecode(byte[] instructions, JSValue[] constantPool, String[] atomPool, int localCount,
+            String[] localVarNames) {
+        this(instructions, constantPool, atomPool, new BytecodeMetadata(localCount, localVarNames));
     }
 
     public String getAtom(int index) {
@@ -40,10 +51,6 @@ public final class Bytecode {
 
     public String[] getAtoms() {
         return atomPool;
-    }
-
-    public JSValue getConstant(int index) {
-        return constantPool[index];
     }
 
     public JSValue[] getConstants() {
@@ -59,7 +66,19 @@ public final class Bytecode {
     }
 
     public int getLocalCount() {
-        return localCount;
+        return metadata.getLocalCount();
+    }
+
+    public String[] getLocalVarNames() {
+        return metadata.getLocalVarNames();
+    }
+
+    public BytecodeMetadata getMetadata() {
+        return metadata;
+    }
+
+    String readAtom(int offset) {
+        return getAtom(readU32(offset));
     }
 
     public int readI32(int offset) {
@@ -71,17 +90,19 @@ public final class Bytecode {
     }
 
     public int readU16(int offset) {
-        return ((instructions[offset] & 0xFF) << 8) | (instructions[offset + 1] & 0xFF);
+        return ByteArrayAccess.read16(instructions, offset);
     }
 
     public int readU32(int offset) {
-        return ((instructions[offset] & 0xFF) << 24) |
-                ((instructions[offset + 1] & 0xFF) << 16) |
-                ((instructions[offset + 2] & 0xFF) << 8) |
-                (instructions[offset + 3] & 0xFF);
+        return ByteArrayAccess.read32(instructions, offset);
     }
 
     public int readU8(int offset) {
         return instructions[offset] & 0xFF;
+    }
+
+    /** A new constant pool leaves instruction offsets and all associated tables intact. */
+    public Bytecode withConstants(JSValue[] constants) {
+        return new Bytecode(instructions, constants, atomPool, metadata);
     }
 }

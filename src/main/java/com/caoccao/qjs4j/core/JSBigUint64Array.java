@@ -16,110 +16,54 @@
 
 package com.caoccao.qjs4j.core;
 
-import java.nio.ByteBuffer;
+import com.caoccao.qjs4j.core.buffer.JSTypedArrayKind;
 
 /**
- * Represents a JavaScript BigUint64Array.
- * 64-bit unsigned integer array.
+ * Represents a JavaScript BigUint64Array. 64-bit unsigned integer array.
  */
 public final class JSBigUint64Array extends JSTypedArray {
     public static final int BYTES_PER_ELEMENT = 8;
     public static final String NAME = "BigUint64Array";
 
     /**
-     * Create a BigUint64Array with a new buffer.
+     * Create a BigUint64Array view on an existing buffer.
      */
-    public JSBigUint64Array(int length) {
-        super(length, BYTES_PER_ELEMENT);
+    public JSBigUint64Array(JSContext context, IJSArrayBuffer buffer, long byteOffset, long length) {
+        super(context, buffer, byteOffset, length, JSTypedArrayKind.BIGUINT64);
     }
 
     /**
-     * Create a BigUint64Array view on an existing buffer.
+     * Create a BigUint64Array with a new buffer.
      */
-    public JSBigUint64Array(JSArrayBufferable buffer, int byteOffset, int length) {
-        super(buffer, byteOffset, length, BYTES_PER_ELEMENT);
+    public JSBigUint64Array(JSContext context, long length) {
+        super(context, length, JSTypedArrayKind.BIGUINT64);
+    }
+
+    @Override
+    protected void integerIndexedElementSet(long index, JSValue value) {
+        setIndexedBigInt(index, value);
+    }
+
+    @Override
+    double readElement(JSByteBuffer buf, long index) {
+        long value = buf.getLong(index * BYTES_PER_ELEMENT);
+        // Convert unsigned long to double (may lose precision for very large values)
+        return Long.compareUnsigned(value, 0) < 0
+                ? (double) (value & Long.MAX_VALUE) + Math.pow(2, 63)
+                : (double) value;
+    }
+
+    @Override
+    JSValue readJSElement(JSByteBuffer buf, long index) {
+        return JSBigInt.fromUnsignedLong(buf.getLong(index * BYTES_PER_ELEMENT));
+    }
+
+    @Override
+    protected void setJSElement(long index, JSValue value) {
+        setBigIntElement(index, value);
     }
 
     public static JSObject create(JSContext context, JSValue... args) {
-        int length = 0;
-        if (args.length >= 1) {
-            JSValue firstArg = args[0];
-            if (firstArg instanceof JSNumber lengthNum) {
-                length = (int) JSTypeConversions.toLength(context, lengthNum);
-            } else if (firstArg instanceof JSArrayBufferable jsArrayBufferable) {
-                length = -1;
-                int byteOffset = 0;
-                if (args.length >= 2) {
-                    byteOffset = (int) JSTypeConversions.toInteger(context, args[1]);
-                }
-                if (args.length >= 3) {
-                    length = (int) JSTypeConversions.toLength(context, JSTypeConversions.toNumber(context, args[2]));
-                }
-                return new JSBigUint64Array(jsArrayBufferable, byteOffset, length >= 0 ? length : jsArrayBufferable.getByteLength() / BYTES_PER_ELEMENT);
-            } else if (firstArg instanceof JSTypedArray jsTypedArray) {
-                length = jsTypedArray.getLength();
-                JSTypedArray newTypedArray = new JSBigUint64Array(length);
-                newTypedArray.setArray(context, jsTypedArray, 0);
-                return newTypedArray;
-            } else if (firstArg instanceof JSArray jsArray) {
-                length = (int) jsArray.getLength();
-                JSTypedArray jsTypedArray = new JSBigUint64Array(length);
-                jsTypedArray.setArray(context, jsArray, 0);
-                return jsTypedArray;
-            } else if (firstArg instanceof JSIterator jsIterator) {
-                JSArray jsArray = JSIteratorHelper.toArray(context, jsIterator);
-                length = (int) jsArray.getLength();
-                JSTypedArray jsTypedArray = new JSBigUint64Array(length);
-                jsTypedArray.setArray(context, jsArray, 0);
-                return jsTypedArray;
-            } else if (firstArg instanceof JSObject jsObject) {
-                length = (int) JSTypeConversions.toLength(context, JSTypeConversions.toNumber(context, jsObject.get("length")));
-                JSTypedArray jsTypedArray = new JSBigUint64Array(length);
-                for (int i = 0; i < length; i++) {
-                    jsTypedArray.setElement(i, JSTypeConversions.toNumber(context, jsObject.get(i)).value());
-                }
-                return jsTypedArray;
-            } else {
-                length = (int) JSTypeConversions.toLength(context, JSTypeConversions.toNumber(context, firstArg));
-            }
-        }
-        JSObject jsObject = new JSBigUint64Array(length);
-        context.transferPrototype(jsObject, NAME);
-        return jsObject;
-    }
-
-    @Override
-    public double getElement(int index) {
-        checkIndex(index);
-        ByteBuffer buf = getByteBuffer();
-        long value = buf.getLong(index * BYTES_PER_ELEMENT);
-        // Convert unsigned long to double (may lose precision for very large values)
-        return Long.compareUnsigned(value, 0) < 0 ?
-                (double) (value & Long.MAX_VALUE) + Math.pow(2, 63) :
-                (double) value;
-    }
-
-    @Override
-    public void setElement(int index, double value) {
-        checkIndex(index);
-        ByteBuffer buf = getByteBuffer();
-        // Convert double to unsigned long
-        long longValue = (long) value;
-        buf.putLong(index * BYTES_PER_ELEMENT, longValue);
-    }
-
-    @Override
-    public JSTypedArray subarray(int begin, int end) {
-        // Normalize indices
-        if (begin < 0) begin = Math.max(length + begin, 0);
-        else begin = Math.min(begin, length);
-
-        if (end < 0) end = Math.max(length + end, 0);
-        else end = Math.min(end, length);
-
-        int newLength = Math.max(end - begin, 0);
-        int newByteOffset = byteOffset + begin * BYTES_PER_ELEMENT;
-
-        return new JSBigUint64Array(buffer, newByteOffset, newLength);
+        return JSTypedArrayKind.BIGUINT64.create(context, args);
     }
 }

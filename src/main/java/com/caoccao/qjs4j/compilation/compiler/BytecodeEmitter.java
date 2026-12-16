@@ -1,0 +1,512 @@
+/*
+ * Copyright (c) 2025-2026. caoccao.com Sam Cao
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.caoccao.qjs4j.compilation.compiler;
+
+import com.caoccao.qjs4j.compilation.ast.SourceLocation;
+import com.caoccao.qjs4j.core.JSBytecodeFunction;
+import com.caoccao.qjs4j.core.JSValue;
+import com.caoccao.qjs4j.utils.ByteArrayAccess;
+import com.caoccao.qjs4j.vm.Bytecode;
+import com.caoccao.qjs4j.vm.BytecodeMetadata;
+import com.caoccao.qjs4j.vm.BytecodeOperands;
+import com.caoccao.qjs4j.vm.DirectEvalScope;
+import com.caoccao.qjs4j.vm.Opcode;
+
+import java.io.ByteArrayOutputStream;
+import java.util.*;
+
+/**
+ * Emits bytecode instructions. Handles encoding of opcodes, operands, and manages constant/atom pools.
+ */
+public final class BytecodeEmitter {
+    private static final int INITIAL_CODE_CAPACITY = 256;
+    private final Map<String, Integer> atomIndexCache;
+    private final List<String> atomPool;
+    /** Callee descriptions indexed by call instruction position, for diagnostics. */
+    private Map<Integer, String> callDescriptions;
+    /**
+     * The scopes open where each closure whose creation records them is created, innermost first. A function is created
+     * at one place in its enclosing code. They are read when the code is built.
+     */
+    private List<ClosureScopeChain> closureScopeChains;
+    /**
+     * Growable code buffer, written and patched in place.
+     * <p>
+     * Not a {@link ByteArrayOutputStream}, which offers no way to overwrite an already-written byte: every
+     * {@link #patchJump(int, int)} and {@link #markCatchAsFinally(int)} would have to copy the whole buffer out, edit
+     * it, reset the stream and copy it back. Compiling a function with <em>J</em> jumps over <em>N</em> bytes of code
+     * would cost O(J&middot;N) in raw array copying, and every {@code if}, loop, {@code &&}, {@code ||}, {@code ?:},
+     * {@code try} and {@code switch} emits at least one patch.
+     */
+    private byte[] code;
+    private int codeSize;
+    private final Map<JSValue, Integer> constantIndexCache;
+    private final List<JSValue> constantPool;
+    /**
+     * The scopes open at each direct eval call, innermost first, by the call instruction's position. They are read when
+     * the code is built, once every one of them holds all its declarations.
+     */
+    private Map<Integer, List<CompilerScope>> directEvalScopeChains;
+    /**
+     * QuickJS's {@code pc2line} table, as flattened (pc, line, column) triples in ascending pc order: the source
+     * position of the instructions from each pc up to the next entry's.
+     */
+    private int[] sourcePositions;
+    private int sourcePositionsSize;
+
+    public BytecodeEmitter() {
+        this.code = new byte[INITIAL_CODE_CAPACITY];
+        this.codeSize = 0;
+        this.constantPool = new ArrayList<>();
+        this.constantIndexCache = new HashMap<>();
+        this.atomPool = new ArrayList<>();
+        this.atomIndexCache = new HashMap<>();
+        this.sourcePositions = new int[3 * 16];
+        this.sourcePositionsSize = 0;
+    }
+
+    /** Jump over the alternate path, then bind its incoming branch to the next instruction. */
+    int beginAlternate(int incoming) {
+        int end = emitJump(Opcode.GOTO);
+        patchJumpToHere(incoming);
+        return end;
+    }
+
+    /**
+     * Build the final Bytecode object.
+     */
+    public Bytecode build(int localCount) {
+        return build(localCount, null);
+    }
+
+    /**
+     * Build the final Bytecode object with local variable name information.
+     */
+    public Bytecode build(int localCount, String[] localVarNames) {
+        byte[] instructions = Arrays.copyOf(code, codeSize);
+        JSValue[] constants = constantPool.toArray(JSValue.NO_ARGS);
+        String[] atoms = atomPool.toArray(new String[0]);
+
+        Map<Integer, DirectEvalScope> directEvalScopes = null;
+        if (directEvalScopeChains != null) {
+            directEvalScopes = new HashMap<>();
+            for (var entry : directEvalScopeChains.entrySet()) {
+                directEvalScopes.put(entry.getKey(), ScopeManager.resolveDirectEvalScope(entry.getValue()));
+            }
+        }
+        if (closureScopeChains != null) {
+            for (ClosureScopeChain chain : closureScopeChains) {
+                chain.function().getTemplate()
+                        .setCreationScope(ScopeManager.resolveDirectEvalScope(chain.openScopes()));
+            }
+        }
+        BytecodeMetadata metadata = new BytecodeMetadata(localCount, localVarNames,
+                Arrays.copyOf(sourcePositions, sourcePositionsSize), callDescriptions, directEvalScopes);
+        return new Bytecode(instructions, constants, atoms, metadata);
+    }
+
+    /**
+     * Get the current bytecode offset.
+     */
+    public int currentOffset() {
+        return codeSize;
+    }
+
+    /** Define the array element and advance the index for the next literal or spread element. */
+    void emitArrayElement() {
+        emitOpcode(Opcode.DEFINE_ARRAY_EL);
+        emitOpcode(Opcode.INC);
+    }
+
+    /**
+     * Emit an atom (interned string) reference. Returns the atom index.
+     */
+    public int emitAtom(String str) {
+        // Cached the same way emitConstant is. A linear atomPool.indexOf(str) per emitted atom
+        // cost O(A^2) for A distinct atoms in a function.
+        Integer cached = atomIndexCache.get(str);
+        int index;
+        if (cached != null) {
+            index = cached;
+        } else {
+            index = atomPool.size();
+            atomPool.add(str);
+            atomIndexCache.put(str, index);
+        }
+        emitU32(index);
+        return index;
+    }
+
+    /**
+     * Record how the call instruction emitted next names its callee, for {@code TypeError: x is not a function}.
+     *
+     * @param description
+     *            the name, or null to describe the value instead
+     */
+    public void emitCallDescription(String description) {
+        if (description == null) {
+            return;
+        }
+        if (callDescriptions == null) {
+            callDescriptions = new HashMap<>();
+        }
+        callDescriptions.put(codeSize, description);
+    }
+
+    /**
+     * Record the scopes open where a closure of {@code function} is created, which decide the bindings of this code
+     * that the closure can see when it looks names up in this code's frame.
+     *
+     * @param scopeManager
+     *            the function's scopes
+     * @param function
+     *            the function template
+     */
+    void emitClosureScope(ScopeManager scopeManager, JSBytecodeFunction function) {
+        if (closureScopeChains == null) {
+            closureScopeChains = new ArrayList<>();
+        }
+        closureScopeChains.add(new ClosureScopeChain(function, scopeManager.openScopes()));
+    }
+
+    void emitConditionalVarInit(String name) {
+        emitOpcodeAtom(Opcode.PUSH_ATOM_VALUE, name);
+        emitOpcodeAtom(Opcode.GET_VAR, "globalThis");
+        emitOpcode(Opcode.IN);
+        int skipJump = emitJump(Opcode.IF_TRUE);
+        emitOpcode(Opcode.UNDEFINED);
+        emitOpcodeAtom(Opcode.PUT_VAR, name);
+        patchJumpToHere(skipJump);
+    }
+
+    /**
+     * Add a constant to the constant pool and emit its index. Returns the constant index.
+     */
+    public int emitConstant(JSValue value) {
+        Integer cached = constantIndexCache.get(value);
+        if (cached != null) {
+            emitU32(cached);
+            return cached;
+        }
+
+        int index = constantPool.size();
+        constantPool.add(value);
+        constantIndexCache.put(value, index);
+        emitU32(index);
+        return index;
+    }
+
+    void emitConstAssignmentError(String name) {
+        emitOpcode(Opcode.DROP);
+        emitThrowError(name, BytecodeOperands.THROW_ERROR_ASSIGN_TO_CONSTANT);
+    }
+
+    /**
+     * Record the scopes open at the direct eval call emitted next, which decide the caller bindings it can see.
+     *
+     * @param scopeManager
+     *            the function's scopes
+     */
+    void emitDirectEvalScope(ScopeManager scopeManager) {
+        if (directEvalScopeChains == null) {
+            directEvalScopeChains = new HashMap<>();
+        }
+        directEvalScopeChains.put(codeSize, scopeManager.openScopes());
+    }
+
+    void emitDrops(int count) {
+        for (int i = 0; i < count; i++) {
+            emitOpcode(Opcode.DROP);
+        }
+    }
+
+    public void emitGetLocal(int localIndex) {
+        emitIntOperand(Opcode.GET_LOC, localIndex);
+    }
+
+    void emitGoto(int target) {
+        emitOpcode(Opcode.GOTO);
+        emitU32(target - (currentOffset() + 4));
+    }
+
+    /**
+     * Emit a signed 32-bit integer value.
+     */
+    public void emitI32(int value) {
+        emitU32(value);
+    }
+
+    /** Emit an instruction whose only operand is an integer of the width specified by the opcode table. */
+    public void emitIntOperand(Opcode op, int value) {
+        switch (op.getSize()) {
+            case 2 -> emitOpcodeU8(op, value);
+            case 3 -> emitOpcodeU16(op, value);
+            case 5 -> emitOpcodeU32(op, value);
+            default -> throw new IllegalArgumentException("Expected a single integer operand for " + op);
+        }
+    }
+
+    /**
+     * Reserve space for a jump offset and return the position to patch later.
+     */
+    public int emitJump(Opcode jumpOp) {
+        emitOpcode(jumpOp);
+        int jumpPos = currentOffset();
+        emitU32(0xFFFFFFFF); // Placeholder
+        return jumpPos;
+    }
+
+    /** Stack on entry is empty or already contains the evaluated call argument in a local. */
+    void emitLocalMethodCall(int receiverLocal, String method, int argumentLocal) {
+        emitGetLocal(receiverLocal);
+        emitOpcodeAtom(Opcode.GET_FIELD2, method);
+        emitOpcode(Opcode.SWAP);
+        if (argumentLocal >= 0) {
+            emitGetLocal(argumentLocal);
+        }
+        emitIntOperand(Opcode.CALL, argumentLocal >= 0 ? 1 : 0);
+    }
+
+    /**
+     * Emit a single opcode.
+     */
+    public void emitOpcode(Opcode op) {
+        int opcode = op.getCode();
+        if (opcode <= 0xFF) {
+            write(opcode);
+        } else {
+            // Extended opcode encoding:
+            // - prefix 0x00 (INVALID opcode slot)
+            // - second byte stores opcode - 256
+            // The VM decoder maps this pair back to the original Opcode enum entry.
+            write(0);
+            write(opcode - 0x100);
+        }
+    }
+
+    /**
+     * Emit an opcode with an atom operand.
+     */
+    public void emitOpcodeAtom(Opcode op, String atom) {
+        emitOpcode(op);
+        emitAtom(atom);
+    }
+
+    /**
+     * Emit an opcode with a constant operand.
+     */
+    public void emitOpcodeConstant(Opcode op, JSValue constant) {
+        emitOpcode(op);
+        emitConstant(constant);
+    }
+
+    /**
+     * Emit an opcode with a u16 operand.
+     */
+    public void emitOpcodeU16(Opcode op, int value) {
+        emitOpcode(op);
+        if (op.getSize() == 5) {
+            emitU32(value);
+        } else {
+            emitU16(value);
+        }
+    }
+
+    /**
+     * Emit an opcode with a u32 operand.
+     */
+    public void emitOpcodeU32(Opcode op, int value) {
+        emitOpcode(op);
+        emitU32(value);
+    }
+
+    /**
+     * Emit an opcode with a u8 operand.
+     */
+    public void emitOpcodeU8(Opcode op, int value) {
+        emitOpcode(op);
+        emitU8(value);
+    }
+
+    public void emitPushConstant(JSValue value) {
+        emitOpcodeConstant(Opcode.PUSH_CONST, value);
+    }
+
+    public void emitPutLocal(int localIndex) {
+        emitIntOperand(Opcode.PUT_LOC, localIndex);
+    }
+
+    /** Reject null and undefined while leaving the original value on the stack. */
+    void emitRequireObjectCoercible() {
+        emitOpcode(Opcode.DUP);
+        emitOpcode(Opcode.TO_OBJECT);
+        emitOpcode(Opcode.DROP);
+    }
+
+    /**
+     * Record the source position of the instructions emitted from here on, for stack traces.
+     * <p>
+     * The recorded positions are what map a program counter back to the source; without them every frame of a stack
+     * trace would report line 1. A position recorded at the current offset replaces one already recorded there, and one
+     * equal to the position in effect is not recorded again, so the table stays as small as the code allows.
+     *
+     * @param location
+     *            the source position, or null to keep the one in effect
+     */
+    public void emitSourcePosition(SourceLocation location) {
+        if (location == null) {
+            return;
+        }
+        if (sourcePositionsSize > 0 && sourcePositions[sourcePositionsSize - 3] == codeSize) {
+            sourcePositionsSize -= 3;
+        }
+        if (sourcePositionsSize > 0 && sourcePositions[sourcePositionsSize - 2] == location.line()
+                && sourcePositions[sourcePositionsSize - 1] == location.column()) {
+            return;
+        }
+        if (sourcePositionsSize + 3 > sourcePositions.length) {
+            sourcePositions = Arrays.copyOf(sourcePositions, sourcePositions.length * 2);
+        }
+        sourcePositions[sourcePositionsSize++] = codeSize;
+        sourcePositions[sourcePositionsSize++] = location.line();
+        sourcePositions[sourcePositionsSize++] = location.column();
+    }
+
+    /** Store a value emitted before its object and property key. */
+    void emitStoreValueBelowReference() {
+        emitOpcode(Opcode.ROT3L);
+        emitOpcode(Opcode.PUT_REF_VALUE);
+    }
+
+    /** Push the prototype of the home object for a super property access. */
+    void emitSuperBase() {
+        emitIntOperand(Opcode.SPECIAL_OBJECT, BytecodeOperands.SPECIAL_OBJECT_HOME_OBJECT);
+        emitOpcode(Opcode.GET_SUPER);
+    }
+
+    void emitThrowError(String message, int errorKind) {
+        emitOpcodeAtom(Opcode.THROW_ERROR, message);
+        emitU8(errorKind);
+    }
+
+    /**
+     * Emit an unsigned 16-bit value (little-endian, see {@link ByteArrayAccess}).
+     */
+    public void emitU16(int value) {
+        ensureCodeCapacity(2);
+        ByteArrayAccess.write16(code, codeSize, value);
+        codeSize += 2;
+    }
+
+    /**
+     * Emit a 32-bit value (little-endian, see {@link ByteArrayAccess}).
+     */
+    public void emitU32(int value) {
+        ensureCodeCapacity(4);
+        ByteArrayAccess.write32(code, codeSize, value);
+        codeSize += 4;
+    }
+
+    /**
+     * Emit an unsigned 8-bit value.
+     */
+    public void emitU8(int value) {
+        write(value);
+    }
+
+    /** Store undefined in a local without leaving a value on the operand stack. */
+    void emitUndefinedLocal(int localIndex) {
+        emitOpcode(Opcode.UNDEFINED);
+        emitPutLocal(localIndex);
+    }
+
+    /**
+     * Append one byte, growing the buffer when needed.
+     *
+     * @param value
+     *            the value whose low 8 bits are appended
+     */
+    private void ensureCodeCapacity(int count) {
+        if (count > code.length - codeSize) {
+            code = Arrays.copyOf(code, Math.max(Math.addExact(codeSize, count), code.length * 2));
+        }
+    }
+
+    /**
+     * Get the atom pool.
+     */
+    public List<String> getAtomPool() {
+        return atomPool;
+    }
+
+    /**
+     * Get the current bytecode as array.
+     */
+    public byte[] getCode() {
+        return Arrays.copyOf(code, codeSize);
+    }
+
+    /**
+     * Get code size in bytes.
+     */
+    public int getCodeSize() {
+        return codeSize;
+    }
+
+    /**
+     * Get the constant pool.
+     */
+    public List<JSValue> getConstantPool() {
+        return constantPool;
+    }
+
+    /**
+     * Mark an already patched CATCH jump offset as a finally handler by setting bit 31 of the I32 offset. The VM uses
+     * this flag to distinguish try-catch from try-finally handlers during generator return unwinding.
+     */
+    public void markCatchAsFinally(int offset) {
+        ByteArrayAccess.write32(code, offset, ByteArrayAccess.read32(code, offset) | Integer.MIN_VALUE);
+    }
+
+    /**
+     * Patch an already emitted jump instruction with the target offset.
+     */
+    public void patchJump(int offset, int target) {
+        int jumpDistance = target - (offset + 4);
+
+        ByteArrayAccess.write32(code, offset, jumpDistance);
+    }
+
+    void patchJumps(Iterable<Integer> offsets, int target) {
+        for (int offset : offsets) {
+            patchJump(offset, target);
+        }
+    }
+
+    void patchJumpToHere(int operandOffset) {
+        patchJump(operandOffset, currentOffset());
+    }
+
+    private void write(int value) {
+        ensureCodeCapacity(1);
+        code[codeSize++] = (byte) value;
+    }
+
+    /** The scopes open, innermost first, where a closure of a function is created. */
+    private record ClosureScopeChain(JSBytecodeFunction function, List<CompilerScope> openScopes) {
+    }
+}

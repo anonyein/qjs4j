@@ -16,72 +16,53 @@
 
 package com.caoccao.qjs4j.core;
 
+import com.caoccao.qjs4j.exceptions.JSTypeErrorException;
+
 import java.lang.ref.WeakReference;
 
 /**
- * Represents a WeakRef object in JavaScript.
- * Based on ES2021 WeakRef specification.
+ * Represents a WeakRef object in JavaScript. Based on ES2021 WeakRef specification.
  * <p>
- * WeakRef allows you to hold a weak reference to an object without preventing
- * its garbage collection. When the object is collected, deref() returns undefined.
+ * WeakRef allows you to hold a weak reference to an object without preventing its garbage collection. When the object
+ * is collected, deref() returns undefined.
  * <p>
- * Key characteristics:
- * - Does not prevent garbage collection of the target
- * - deref() returns the target if still alive, undefined if collected
- * - Only works with objects, not primitives
- * - Part of the WeakRefs proposal (ES2021)
+ * Key characteristics: - Does not prevent garbage collection of the target - deref() returns the target if still alive,
+ * undefined if collected - Works with objects and symbols - Part of the WeakRefs proposal (ES2021)
  */
 public final class JSWeakRef extends JSObject {
     public static final String NAME = "WeakRef";
-    private final WeakReference<JSObject> targetRef;
+    private final WeakReference<JSValue> targetRef;
 
     /**
      * Create a new WeakRef.
      *
-     * @param target The target object to weakly reference
+     * @param target
+     *            The target object to weakly reference
      */
-    public JSWeakRef(JSObject target) {
-        super();
+    public JSWeakRef(JSContext context, JSValue target) {
+        super(context);
         if (target == null) {
-            throw new IllegalArgumentException("WeakRef target cannot be null");
+            throw new JSTypeErrorException("WeakRef target cannot be null");
         }
         this.targetRef = new WeakReference<>(target);
     }
 
-    public static JSObject create(JSContext context, JSValue... args) {
-        // WeakRef requires exactly 1 argument: target
-        if (args.length == 0) {
-            return context.throwTypeError("WeakRef: invalid target");
-        }
-        JSValue targetArg = args[0];
-        if (!(targetArg instanceof JSObject targetObj)) {
-            return context.throwTypeError("WeakRef: invalid target");
-        }
-        JSWeakRef weakRef = new JSWeakRef(targetObj);
-        context.transferPrototype(weakRef, NAME);
-        // Add deref() method AFTER transferPrototype
-        weakRef.set("deref", new JSNativeFunction("deref", 0, (childContext, thisArg, args1) -> weakRef.deref()));
-        return weakRef;
-    }
-
     /**
-     * Dereference the weak reference.
-     * ES2021 WeakRef.prototype.deref()
+     * Dereference the weak reference. ES2021 WeakRef.prototype.deref()
      *
      * @return The target object if still alive, undefined if collected
      */
     public JSValue deref() {
-        JSObject target = targetRef.get();
+        JSValue target = targetRef.get();
         return target != null ? target : JSUndefined.INSTANCE;
     }
 
     /**
-     * Get the underlying weak reference.
-     * For internal use.
+     * Get the underlying weak reference. For internal use.
      *
      * @return The Java WeakReference
      */
-    public WeakReference<JSObject> getWeakReference() {
+    public WeakReference<JSValue> getWeakReference() {
         return targetRef;
     }
 
@@ -97,5 +78,23 @@ public final class JSWeakRef extends JSObject {
     @Override
     public String toString() {
         return "[object WeakRef]";
+    }
+
+    public static JSObject create(JSContext context, JSValue... args) {
+        // WeakRef requires exactly 1 argument: target
+        if (args.length == 0) {
+            return context.throwTypeError("WeakRef: invalid target");
+        }
+        JSValue targetArg = args[0];
+        if (!isWeakRefTarget(targetArg)) {
+            return context.throwTypeError("WeakRef: invalid target");
+        }
+        JSWeakRef weakRef = new JSWeakRef(context, targetArg);
+        context.transferPrototype(weakRef, NAME);
+        return weakRef;
+    }
+
+    public static boolean isWeakRefTarget(JSValue value) {
+        return JSTypeChecking.canBeHeldWeakly(value);
     }
 }

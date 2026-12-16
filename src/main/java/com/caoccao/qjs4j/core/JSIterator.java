@@ -16,130 +16,208 @@
 
 package com.caoccao.qjs4j.core;
 
+import com.caoccao.qjs4j.core.iterator.IteratorKind;
+import com.caoccao.qjs4j.core.iterator.JSIteratorHelper;
+import com.caoccao.qjs4j.core.value.JSStackValue;
+
 /**
- * Represents a JavaScript Iterator object.
- * Based on ES2020 Iterator protocol.
+ * Represents a JavaScript Iterator object. Based on ES2020 Iterator protocol.
  * <p>
- * An iterator is an object that implements the iterator protocol by having a next() method
- * that returns an object with two properties: value and done.
+ * An iterator is an object that implements the iterator protocol by having a next() method that returns an object with
+ * two properties: value and done.
  */
-public class JSIterator extends JSObject {
+public final class JSIterator extends JSObject {
+    public static final String NAME = "Iterator";
     private final JSContext context;
-    private final IteratorFunction iteratorFunction;
     private boolean exhausted;
+    private final IteratorFunction iteratorFunction;
+    /**
+     * The iterator's kind, the {@code Symbol.toStringTag} it was created with ("Array Iterator", "Map Iterator", …), or
+     * null for a generic one. Its prototype's {@code next} steps only an iterator of the same kind, whatever the
+     * JavaScript properties of either say.
+     */
+    private final String toStringTag;
 
     /**
      * Create an iterator with the given iteration logic.
      */
     public JSIterator(JSContext context, IteratorFunction iteratorFunction) {
-        super();
+        this(context, iteratorFunction, null, true);
+    }
+
+    /**
+     * Create an iterator with the given iteration logic and optional toStringTag.
+     */
+    public JSIterator(JSContext context, IteratorFunction iteratorFunction, String toStringTag) {
+        this(context, iteratorFunction, toStringTag, true);
+    }
+
+    /**
+     * Create an iterator with optional own next() installation.
+     */
+    public JSIterator(JSContext context, IteratorFunction iteratorFunction, String toStringTag, boolean defineOwnNext) {
+        super(context);
         this.context = context;
         this.iteratorFunction = iteratorFunction;
+        this.toStringTag = toStringTag;
         this.exhausted = false;
 
-        // Set up 'next' method as a property (required by iterator protocol)
-        JSNativeFunction nextMethod = new JSNativeFunction("next", 0, (childContext, thisArg, args) -> {
-            if (thisArg instanceof JSIterator iter) {
-                return iter.next();
-            }
-            return this.next();
-        });
-        this.set("next", nextMethod);
+        // Use shared iterator-type-specific prototype if available
+        JSObject iterProto = (toStringTag != null) ? context.getIteratorPrototype(toStringTag) : null;
+        if (iterProto != null) {
+            this.setPrototype(iterProto);
+        } else {
+            context.transferPrototype(this, NAME);
+        }
 
-        // Make the iterator iterable by adding [Symbol.iterator] method
-        JSNativeFunction iteratorMethod = new JSNativeFunction("@@iterator", 0, (childContext, thisArg, args) -> this);
-        this.set(PropertyKey.fromSymbol(JSSymbol.ITERATOR), iteratorMethod);
+        if (defineOwnNext && iterProto == null) {
+            // Set up 'next' as an own property for iterator kinds that do not
+            // rely on prototype-dispatched next semantics.
+            // When a shared prototype exists, the prototype's next() handles dispatch.
+            JSNativeFunction nextMethod = new JSNativeFunction(context, "next", 0, (childContext, thisArg, args) -> {
+                if (thisArg instanceof JSIterator iter) {
+                    return iter.next();
+                }
+                return this.next();
+            });
+            this.set(JSPropertyKey.NEXT, nextMethod);
+        }
+
+        // Only set own toStringTag if no shared prototype provides it
+        if (toStringTag != null && iterProto == null) {
+            defineProperty(JSPropertyKey.SYMBOL_TO_STRING_TAG, JSPropertyDescriptor
+                    .dataDescriptor(new JSString(toStringTag), JSPropertyDescriptor.DataState.Configurable));
+        }
+    }
+
+    /**
+     * The kind this iterator was created with: its {@code Symbol.toStringTag}, or null for a generic iterator.
+     *
+     * @return the tag, such as "Set Iterator"
+     */
+    public String getToStringTag() {
+        return toStringTag;
+    }
+
+    /** Identifies the array values cursor. Direct steps also require the captured {@code next} to be intrinsic. */
+    public boolean isArrayValuesIterator() {
+        return iteratorFunction instanceof ArrayValues;
+    }
+
+    /**
+     * Get the next value in the iteration. Returns an object with 'value' and 'done' properties.
+     */
+    public JSObject next() {
+        return step().toObject();
+    }
+
+    /**
+     * Advance the iteration without building the {@code {value, done}} result object: what {@link #next()} does before
+     * wrapping the answer.
+     *
+     * @return the step's value and done flag
+     */
+    public IteratorResult step() {
+        if (exhausted) {
+            return IteratorResult.done(context);
+        }
+        IteratorResult result = iteratorFunction.next();
+        if (result.done) {
+            exhausted = true;
+        }
+        return result;
+    }
+
+    /**
+     * Advance an iterator whose captured next method is intrinsic. Array values can go straight to the consumer without
+     * allocating an {@link IteratorResult} per element.
+     *
+     * @return the value, or {@link JSIteratorHelper#ITERATOR_DONE} on completion
+     */
+    public JSStackValue stepValue() {
+        if (iteratorFunction instanceof ArrayValues values) {
+            return values.nextValue();
+        }
+        IteratorResult result = step();
+        return result.done ? JSIteratorHelper.ITERATOR_DONE : result.value;
+    }
+
+    @Override
+    public String toString() {
+        return "[object Iterator]";
     }
 
     /**
      * Create an array iterator.
      */
     public static JSIterator arrayIterator(JSContext context, JSArray array) {
-        final int[] index = {0};
-        return new JSIterator(context, () -> {
-            if (index[0] < array.getLength()) {
-                JSValue value = array.get(index[0]++);
-                return IteratorResult.of(context, value);
-            }
-            return IteratorResult.done(context);
-        });
+        return new JSIterator(context, arrayValues(context, array), "Array Iterator", false);
+    }
+
+    static IteratorFunction arrayValues(JSContext context, JSArray array) {
+        return new ArrayValues(context, array);
     }
 
     /**
      * Create a Map entries iterator.
      */
     public static JSIterator mapEntriesIterator(JSContext context, JSMap map) {
-        final java.util.Iterator<java.util.Map.Entry<JSMap.KeyWrapper, JSValue>> iter = map.entries().iterator();
+        return mapIterator(context, map, IteratorKind.ENTRIES);
+    }
+
+    private static JSIterator mapIterator(JSContext context, JSMap map, IteratorKind kind) {
+        JSMap.IterationCursor cursor = map.createIterationCursor();
         return new JSIterator(context, () -> {
-            if (iter.hasNext()) {
-                java.util.Map.Entry<JSMap.KeyWrapper, JSValue> entry = iter.next();
-                JSArray pair = context.createJSArray();
-                pair.push(entry.getKey().value());
-                pair.push(entry.getValue());
-                return IteratorResult.of(context, pair);
+            JSMap.IterationEntry entry = map.nextIterationEntry(cursor);
+            if (entry == null) {
+                return IteratorResult.done(context);
             }
-            return IteratorResult.done(context);
-        });
+            JSValue value = switch (kind) {
+                case KEYS -> entry.key();
+                case VALUES -> entry.value();
+                case ENTRIES -> context.createJSArray(entry.key(), entry.value());
+            };
+            return IteratorResult.of(context, value);
+        }, "Map Iterator", false);
     }
 
     /**
      * Create a Map keys iterator.
      */
     public static JSIterator mapKeysIterator(JSContext context, JSMap map) {
-        final java.util.Iterator<JSMap.KeyWrapper> iter = map.keys().iterator();
-        return new JSIterator(context, () -> {
-            if (iter.hasNext()) {
-                JSValue key = iter.next().value();
-                return IteratorResult.of(context, key);
-            }
-            return IteratorResult.done(context);
-        });
+        return mapIterator(context, map, IteratorKind.KEYS);
     }
 
     /**
      * Create a Map values iterator.
      */
     public static JSIterator mapValuesIterator(JSContext context, JSMap map) {
-        final java.util.Iterator<JSValue> iter = map.values().iterator();
-        return new JSIterator(context, () -> {
-            if (iter.hasNext()) {
-                JSValue value = iter.next();
-                return IteratorResult.of(context, value);
-            }
-            return IteratorResult.done(context);
-        });
+        return mapIterator(context, map, IteratorKind.VALUES);
     }
 
     /**
-     * Create a Set entries iterator.
-     * Returns [value, value] pairs (Set uses value twice for consistency with Map).
+     * Create a Set entries iterator. Returns [value, value] pairs (Set uses value twice for consistency with Map).
      */
     public static JSIterator setEntriesIterator(JSContext context, JSSet set) {
-        final java.util.Iterator<JSMap.KeyWrapper> iter = set.values().iterator();
+        return setIterator(context, set, true);
+    }
+
+    private static JSIterator setIterator(JSContext context, JSSet set, boolean entries) {
+        JSSet.IterationCursor cursor = set.createIterationCursor();
         return new JSIterator(context, () -> {
-            if (iter.hasNext()) {
-                JSValue value = iter.next().value();
-                JSArray pair = context.createJSArray();
-                pair.push(value);
-                pair.push(value); // In Set, both elements are the same value
-                return IteratorResult.of(context, pair);
+            JSValue value = set.nextIterationValue(cursor);
+            if (value == null) {
+                return IteratorResult.done(context);
             }
-            return IteratorResult.done(context);
-        });
+            return IteratorResult.of(context, entries ? context.createJSArray(value, value) : value);
+        }, "Set Iterator", false);
     }
 
     /**
      * Create a Set values iterator.
      */
     public static JSIterator setValuesIterator(JSContext context, JSSet set) {
-        final java.util.Iterator<JSMap.KeyWrapper> iter = set.values().iterator();
-        return new JSIterator(context, () -> {
-            if (iter.hasNext()) {
-                JSValue value = iter.next().value();
-                return IteratorResult.of(context, value);
-            }
-            return IteratorResult.done(context);
-        });
+        return setIterator(context, set, false);
     }
 
     /**
@@ -157,28 +235,37 @@ public class JSIterator extends JSObject {
                 return IteratorResult.of(context, new JSString(character));
             }
             return IteratorResult.done(context);
-        });
+        }, "String Iterator", false);
     }
 
-    /**
-     * Get the next value in the iteration.
-     * Returns an object with 'value' and 'done' properties.
-     */
-    public JSObject next() {
-        if (exhausted) {
-            return IteratorResult.done(context).toObject();
+    /** The same cursor backs direct iteration and calls to next(), including calls from an element getter. */
+    private static final class ArrayValues implements IteratorFunction {
+        /** Cleared on exhaustion, so a retained iterator releases its array and stays done if the array grows. */
+        private JSArray array;
+        private final JSContext context;
+        private long index;
+
+        private ArrayValues(JSContext context, JSArray array) {
+            this.context = context;
+            this.array = array;
         }
 
-        IteratorResult result = iteratorFunction.next();
-        if (result.done) {
-            exhausted = true;
+        @Override
+        public IteratorResult next() {
+            JSStackValue value = nextValue();
+            return value == JSIteratorHelper.ITERATOR_DONE
+                    ? IteratorResult.done(context)
+                    : IteratorResult.of(context, (JSValue) value);
         }
-        return result.toObject();
-    }
 
-    @Override
-    public String toString() {
-        return "[object Iterator]";
+        private JSStackValue nextValue() {
+            if (array == null || index >= array.getLength()) {
+                array = null;
+                return JSIteratorHelper.ITERATOR_DONE;
+            }
+            // Advance before [[Get]], which may throw or re-enter this iterator.
+            return JSIteratorHelper.getArrayLikeValue(array, index++);
+        }
     }
 
     /**
@@ -198,14 +285,18 @@ public class JSIterator extends JSObject {
      * Represents an iterator result: { value: any, done: boolean }
      */
     public static class IteratorResult {
+        private final JSContext context;
         public final boolean done;
         public final JSValue value;
-        private final JSContext context;
 
         public IteratorResult(JSContext context, JSValue value, boolean done) {
             this.context = context;
             this.value = value;
             this.done = done;
+        }
+
+        public JSObject toObject() {
+            return context.createIteratorResult(value, done);
         }
 
         public static IteratorResult done(JSContext context) {
@@ -214,13 +305,6 @@ public class JSIterator extends JSObject {
 
         public static IteratorResult of(JSContext context, JSValue value) {
             return new IteratorResult(context, value, false);
-        }
-
-        public JSObject toObject() {
-            JSObject obj = context.createJSObject();
-            obj.set("value", value);
-            obj.set("done", JSBoolean.valueOf(done));
-            return obj;
         }
     }
 }

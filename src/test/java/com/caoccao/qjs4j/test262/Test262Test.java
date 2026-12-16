@@ -26,39 +26,20 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
- * JUnit integration for test262 tests.
- * This allows running test262 tests from IDEs and Gradle.
+ * JUnit integration for test262 tests. This allows running test262 tests from IDEs and Gradle.
  * <p>
- * Note: This test is disabled by default as it runs a large suite of tests.
- * Enable it by removing the @Disabled annotation or run via command line:
- * ./gradlew test --tests "Test262Test"
+ * Note: This test is disabled by default as it runs a large suite of tests. Enable it by removing the @Disabled
+ * annotation or run via command line: ./gradlew test --tests "Test262Test"
  */
 public class Test262Test {
     private static final Path TEST262_ROOT = Paths.get("../test262");
-
-    private List<Path> discoverTests(Path testsDir, Test262Config config) throws IOException {
-        List<Path> testFiles = new ArrayList<>();
-
-        try (Stream<Path> paths = Files.walk(testsDir)) {
-            paths.filter(Files::isRegularFile)
-                    .filter(p -> p.toString().endsWith(".js"))
-                    .filter(p -> !p.toString().contains("_FIXTURE"))
-                    .filter(p -> config.matchesIncludePattern(p))
-                    .limit(config.getMaxTests())
-                    .forEach(testFiles::add);
-        }
-
-        return testFiles;
-    }
 
     private String getTestName(Path testFile) {
         Path relativePath = TEST262_ROOT.relativize(testFile);
@@ -69,7 +50,7 @@ public class Test262Test {
     @TestFactory
     Collection<DynamicTest> test262Suite() throws IOException {
         if (!Files.exists(TEST262_ROOT)) {
-            System.err.println("Warning: test262 not found at " + TEST262_ROOT.toAbsolutePath());
+            System.err.println("Warning: test262 not found at " + TEST262_ROOT.toAbsolutePath().normalize());
             System.err.println("Skipping test262 tests. To run them, clone test262:");
             System.err.println("  cd .. && git clone https://github.com/tc39/test262.git");
             return List.of();
@@ -81,30 +62,26 @@ public class Test262Test {
         Test262Executor executor = new Test262Executor(harnessLoader, config.getAsyncTimeoutMs());
 
         Path testsDir = TEST262_ROOT.resolve("test");
-        List<Path> testFiles = discoverTests(testsDir, config);
+        List<Path> testFiles = Test262Runner.discoverTests(testsDir, config, config.getMaxTests());
 
-        return testFiles.stream()
-                .map(testFile -> DynamicTest.dynamicTest(
-                        getTestName(testFile),
-                        () -> {
-                            Test262TestCase testCase = parser.parse(testFile);
+        return testFiles.stream().map(testFile -> DynamicTest.dynamicTest(getTestName(testFile), () -> {
+            Test262TestCase testCase = new Test262TestCase(testFile);
+            parser.parse(testCase);
 
-                            // Skip if necessary
-                            if (config.shouldSkipTest(testCase)) {
-                                return; // JUnit doesn't have explicit skip, just return
-                            }
+            // Skip if necessary
+            if (config.shouldSkipTest(testCase)) {
+                return; // JUnit doesn't have explicit skip, just return
+            }
 
-                            TestResult result = executor.execute(testCase);
+            TestResult result = executor.execute(testCase);
 
-                            if (result.isFailed()) {
-                                fail(result.getMessage());
-                            } else if (result.isTimeout()) {
-                                fail("Test timeout after " + config.getAsyncTimeoutMs() + "ms");
-                            }
-                            // Pass and skip are both successful
-                        }
-                ))
-                .collect(Collectors.toList());
+            if (result.isFailed()) {
+                fail(result.message());
+            } else if (result.isTimeout()) {
+                fail("Test timeout after " + config.getAsyncTimeoutMs() + "ms");
+            }
+            // Pass and skip are both successful
+        })).collect(Collectors.toList());
     }
 
     @Test

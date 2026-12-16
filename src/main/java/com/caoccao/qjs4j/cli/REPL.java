@@ -17,46 +17,124 @@
 package com.caoccao.qjs4j.cli;
 
 import com.caoccao.qjs4j.core.JSContext;
+import com.caoccao.qjs4j.core.JSFileSystemModuleLoader;
 import com.caoccao.qjs4j.core.JSRuntime;
+import com.caoccao.qjs4j.core.JSRuntimeOptions;
+import com.caoccao.qjs4j.core.JSUndefined;
 import com.caoccao.qjs4j.core.JSValue;
+import com.caoccao.qjs4j.exceptions.JSTerminationException;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.util.function.Consumer;
 
 /**
  * Read-Eval-Print Loop for interactive JavaScript execution.
+ * <p>
+ * The loop owns its runtime and its context and is {@link AutoCloseable}, so the interactive mode releases what it
+ * created. Keeping only the context would leave the {@code JSRuntime} a local that goes out of scope at the end of the
+ * constructor, with nothing left to close it.
+ * <p>
+ * Results are rendered by the same formatter {@code console.log} uses, which reads objects through physical storage
+ * rather than through {@code Get}, so printing a prompt result cannot run a guest accessor.
  */
-public final class REPL {
+public final class REPL implements AutoCloseable {
     private final JSContext context;
+    private final PrintStream errorStream;
+    private final PrintStream outputStream;
     private final BufferedReader reader;
+    private final JSRuntime runtime;
 
     public REPL() {
-        JSRuntime runtime = new JSRuntime();
+        this(System.in, System.out, System.err);
+    }
+
+    /**
+     * Create a REPL over explicit streams, which is what makes the loop testable.
+     *
+     * @param input
+     *            the source of lines
+     * @param output
+     *            where results are printed
+     * @param errorOutput
+     *            where errors are printed
+     */
+    public REPL(InputStream input, PrintStream output, PrintStream errorOutput) {
+        this(input, output, errorOutput, runtime -> {
+        });
+    }
+
+    /**
+     * Create a REPL over explicit streams, handing the runtime to a hook before the first line is read.
+     *
+     * @param input
+     *            the source of lines
+     * @param output
+     *            where results are printed
+     * @param errorOutput
+     *            where errors are printed
+     * @param runtimeHook
+     *            receives the runtime the loop evaluates in
+     */
+    REPL(InputStream input, PrintStream output, PrintStream errorOutput, Consumer<JSRuntime> runtimeHook) {
+        this.runtime = new JSRuntime(new JSRuntimeOptions().setModuleLoader(new JSFileSystemModuleLoader()));
+        runtimeHook.accept(runtime);
         this.context = runtime.createContext();
-        this.reader = new BufferedReader(new InputStreamReader(System.in));
+        this.reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
+        this.outputStream = output;
+        this.errorStream = errorOutput;
+    }
+
+    @Override
+    public void close() {
+        runtime.close();
     }
 
     public void run() {
-        System.out.println("QuickJS REPL - Type JavaScript code");
+        outputStream.println("QuickJS REPL - Type JavaScript code");
         while (true) {
             try {
-                System.out.print("qjs> ");
+                outputStream.print("qjs> ");
+                outputStream.flush();
                 String line = reader.readLine();
                 if (line == null || line.equals("exit") || line.equals("quit")) {
                     break;
                 }
+                if (line.isBlank()) {
+                    continue;
+                }
 
                 JSValue result = context.eval(line);
-                if (result != null) {
-                    System.out.println(stringify(result));
+                // An expression that evaluates to undefined prints nothing, as in every other
+                // JavaScript REPL; a value that happens to be `undefined` is not interesting and
+                // printing it for every statement is noise.
+                if (result != null && !(result instanceof JSUndefined)) {
+                    outputStream.println(stringify(result));
                 }
-            } catch (Exception e) {
-                System.err.println("Error: " + e.getMessage());
+            } catch (IOException e) {
+                errorStream.println("Error: " + e.getMessage());
+                break;
+            } catch (JSTerminationException e) {
+                // An interrupted evaluation, or an engine defect: report it and let the next line run. The
+                // interrupt flag stays set until cleared, so clear it or every later line would stop at once.
+                errorStream.println("Error: " + e.getMessage());
+                runtime.clearInterrupt();
+            } catch (RuntimeException | Error e) {
+                // An Error, such as an OutOfMemoryError, is reported and the session goes on, rather than
+                // ending with a JVM stack dump.
+                errorStream.println("Error: " + e);
             }
         }
     }
 
+    /**
+     * Render an evaluation result for the prompt.
+     *
+     * @param value
+     *            the result
+     * @return the text to print
+     */
     private String stringify(JSValue value) {
-        return null;
+        return context.getJSGlobalObject().getConsole().formatValue(context, value);
     }
 }

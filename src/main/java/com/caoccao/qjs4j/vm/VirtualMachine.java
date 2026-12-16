@@ -16,136 +16,602 @@
 
 package com.caoccao.qjs4j.vm;
 
-import com.caoccao.qjs4j.builtins.BigIntConstructor;
-import com.caoccao.qjs4j.builtins.SymbolConstructor;
 import com.caoccao.qjs4j.core.*;
+import com.caoccao.qjs4j.core.function.JSConstructorType;
+import com.caoccao.qjs4j.core.iterator.JSGeneratorState;
+import com.caoccao.qjs4j.core.value.JSStackValue;
+import com.caoccao.qjs4j.exceptions.JSEngineInvariantException;
+import com.caoccao.qjs4j.exceptions.JSErrorException;
 import com.caoccao.qjs4j.exceptions.JSException;
+import com.caoccao.qjs4j.exceptions.JSTerminationException;
 import com.caoccao.qjs4j.exceptions.JSVirtualMachineException;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.math.BigInteger;
+import java.util.*;
 
 /**
- * The JavaScript virtual machine bytecode interpreter.
- * Executes compiled bytecode using a stack-based architecture.
+ * The JavaScript virtual machine bytecode interpreter. Executes compiled bytecode using a stack-based architecture.
  */
 public final class VirtualMachine {
-    private static final boolean DEBUG = false;
-    private final JSContext context;
-    private final StringBuilder propertyAccessChain;  // Track last property access for better error messages
-    private final CallStack valueStack;
-    private StackFrame currentFrame;
-    private JSValue pendingException;
-    private boolean propertyAccessLock;  // When true, don't update lastPropertyAccess (during argument evaluation)
-    private YieldResult yieldResult;  // Set when generator yields
-    private int yieldSkipCount;  // How many yields to skip (for resuming generators)
+    private static final JSBigInt BIGINT_ONE = new JSBigInt(1);
+    private static final JSStackValue[] EMPTY_SUSPENDED_STACK = new JSStackValue[0];
+    /**
+     * The exception value a generator's return completion travels through its {@code finally} blocks as.
+     * <p>
+     * {@code generator.return(v)} resumes the generator with a return completion, which must run every enclosing
+     * {@code finally} block and skip every {@code catch}. It is unwound like an exception, but carried as this private
+     * value rather than as {@code v} itself, so the unwinder can tell it from an exception a {@code finally} block
+     * throws: that throw replaces the return completion and is catchable. The value being returned is held in
+     * {@link #generatorReturnValue}, and in the generator's state while it is suspended inside a {@code finally}. Using
+     * {@code v} as the payload made a throw in a {@code finally} indistinguishable from the return, so it was
+     * swallowed, and a {@code yield} in a {@code finally} later rethrew {@code v} as an ordinary exception.
+     */
+    static final JSValue GENERATOR_RETURN_SIGNAL = new JSSymbol("GeneratorReturnSignal");
+    /**
+     * Interrupt-counter decrements between checks of the deadline and the host's interrupt request. The interpreter
+     * decrements the counter per backward jump and per handler it runs, as QuickJS polls on its jumps and calls, and on
+     * entry to an activation by one for each {@link Interpreter#CODE_BYTES_PER_COUNT} bytes of code it can run going
+     * forward: a loop polls every ~65K turns, and code that runs straight through every ~65K instructions.
+     */
+    static final int INTERRUPT_CHECK_INTERVAL = 0xFFFF;
+    /**
+     * The furthest an execution deadline can be: half the range of {@link System#nanoTime()} differences, about 146
+     * years, so that the deadline reading cannot wrap past the readings before it.
+     */
+    static final long MAX_EXECUTION_DEADLINE_MILLIS = Long.MAX_VALUE / 2 / 1_000_000L;
+    /** The {@link #executionDeadlineNanoTime} of a VM without a deadline. */
+    static final long NO_EXECUTION_DEADLINE = Long.MIN_VALUE;
+    /**
+     * Calls with at most this many arguments borrow {@link #smallArgsBuffer} instead of allocating an argument array.
+     */
+    static final int SMALL_ARGS_BUFFER_SIZE = 8;
+    static final JSValue UNINITIALIZED_MARKER = new JSSymbol("UninitializedMarker");
+    JSGeneratorState activeGeneratorState;
+    boolean awaitSuspensionEnabled;
+    JSPromise awaitSuspensionPromise;
+    final JSContext context;
+    StackFrame currentFrame;
+    /**
+     * The {@link System#nanoTime()} reading at which {@link #checkExecutionInterrupt()} ends the evaluation, or
+     * {@link #NO_EXECUTION_DEADLINE}.
+     */
+    long executionDeadlineNanoTime = NO_EXECUTION_DEADLINE;
+    /** Identifies the caller below a tail call driven from another realm. Nested ordinary calls drive their own. */
+    private Object foreignTailCaller;
+    int generatorResumeIndex;
+    List<JSGeneratorState.ResumeRecord> generatorResumeRecords;
+    JSValue generatorReturnValue; // The value of the return completion GENERATOR_RETURN_SIGNAL stands for
+    final Interpreter interpreter;
+    int interruptCounter;
+    JSValue lastConstructorThisArg; // Saved from frame before return for derived constructor check
+    /** The frame whose script called the native function now running, or null; see {@link CallOpcodes}. */
+    StackFrame nativeCallFrame;
+    JSValue pendingException;
+    final JSValue[] singleArgBuffer = new JSValue[1]; // Reusable 1-element args buffer
+    final JSValue[] smallArgsBuffer = new JSValue[SMALL_ARGS_BUFFER_SIZE]; // Reusable small args buffer
+    TailCallRequest tailCallPending; // Set by TAIL_CALL handler for trampoline in execute()
+    final CallStack valueStack;
+    YieldResult yieldResult; // Set when generator yields
 
     public VirtualMachine(JSContext context) {
-        this.valueStack = new CallStack();
+        this.valueStack = new CallStack(context.getRuntime().getOptions().getMaxOperandStackSize());
         this.context = context;
-        this.currentFrame = null;
-        this.pendingException = null;
-        this.propertyAccessChain = new StringBuilder();
-        this.propertyAccessLock = false;
-        this.yieldResult = null;
-        this.yieldSkipCount = 0;
-    }
-
-    // Debug helper: dump top N values from the VM value stack
-    private void debugDumpStack(String tag, int pc, int n) {
-        if (!DEBUG) {
-            return;
-        }
-
-        int top = valueStack.getStackTop();
-        StringBuilder sb = new StringBuilder();
-        sb.append("STACK_DUMP ").append(tag).append(" PC=").append(pc).append(" top=").append(top).append("\n");
-        for (int i = 0; i < n; i++) {
-            try {
-                JSValue v = valueStack.peek(i);
-                String cls = v == null ? "null" : v.getClass().getSimpleName();
-                sb.append("  [+").append(i).append("] ").append(cls).append(" -> ").append(String.valueOf(v)).append("\n");
-            } catch (Exception e) {
-                sb.append("  [+").append(i).append("] <no-value>\n");
-            }
-        }
-        System.out.print(sb.toString());
+        this.interpreter = new Interpreter(this);
+        this.generatorResumeRecords = List.of();
     }
 
     /**
-     * Clear the pending exception in the VM.
-     * This is needed when an async function catches an exception.
+     * Begin an activation of a frame: set its program counter and operand stack, and, for a resumed generator, put back
+     * the operands it was suspended with and deliver the value it is resumed with.
+     */
+    void activateFrame(StackFrame frame, StackFrame previousFrame, int frameStackBase, int restoreStackTop,
+            boolean savedStrictMode, JSGeneratorState generatorStateForExecution, boolean resumeGeneratorExecution) {
+        frame.activate(this, previousFrame, frameStackBase, restoreStackTop, savedStrictMode);
+        if (resumeGeneratorExecution) {
+            restoreGeneratorFrame(frame, frameStackBase, generatorStateForExecution);
+        } else {
+            frame.sp = valueStack.stackTop;
+        }
+    }
+
+    JSValue addValues(JSValue left, JSValue right) {
+        JSValue leftPrimitive = JSTypeConversions.toPrimitive(context, left, JSTypeConversions.PreferredType.DEFAULT);
+        if (context.hasPendingException()) {
+            capturePendingException();
+            return JSUndefined.INSTANCE;
+        }
+        JSValue rightPrimitive = JSTypeConversions.toPrimitive(context, right, JSTypeConversions.PreferredType.DEFAULT);
+        if (context.hasPendingException()) {
+            capturePendingException();
+            return JSUndefined.INSTANCE;
+        }
+
+        if (leftPrimitive instanceof JSString || rightPrimitive instanceof JSString) {
+            JSString leftString = JSTypeConversions.toString(context, leftPrimitive);
+            JSString rightString = JSTypeConversions.toString(context, rightPrimitive);
+            if (context.hasPendingException()) {
+                capturePendingException();
+                return JSUndefined.INSTANCE;
+            }
+            // Check before concatenating: `s = s + s` in a loop reached OutOfMemoryError rather
+            // than the RangeError the specification calls for.
+            if ((long) leftString.length() + rightString.length() > JSString.MAX_LENGTH) {
+                pendingException = context.throwRangeError("Invalid string length");
+                context.clearPendingException();
+                return JSUndefined.INSTANCE;
+            }
+            // A long result stays a rope, so appending in a loop does not copy the whole string each time.
+            return JSString.concat(leftString, rightString);
+        }
+
+        JSValue leftNumeric = toNumericValue(leftPrimitive);
+        if (context.hasPendingException()) {
+            capturePendingException();
+            return JSUndefined.INSTANCE;
+        }
+        JSValue rightNumeric = toNumericValue(rightPrimitive);
+        if (context.hasPendingException()) {
+            capturePendingException();
+            return JSUndefined.INSTANCE;
+        }
+        if (leftNumeric instanceof JSBigInt leftBigInt && rightNumeric instanceof JSBigInt rightBigInt) {
+            return leftBigInt.add(rightBigInt);
+        }
+        if (leftNumeric instanceof JSBigInt || rightNumeric instanceof JSBigInt) {
+            return throwMixedBigIntTypeError();
+        }
+        return JSNumber.of(((JSNumber) leftNumeric).value() + ((JSNumber) rightNumeric).value());
+    }
+
+    /**
+     * Return a reusable args buffer for the given argument count. For 0 args, returns JSValue.NO_ARGS (shared empty).
+     * For 1-8 args, returns smallArgsBuffer (caller fills it). For &gt;8 args, allocates a new array.
+     * <p>
+     * The returned buffer (except NO_ARGS) is owned by this VM, and there is exactly one of it. The contract is
+     * therefore strict: <strong>the caller must fill the buffer and hand it to {@link StackFrame} — which copies it —
+     * before anything that can run user code, because the engine is deeply re-entrant and a getter, a
+     * {@code Symbol.toPrimitive}, a Proxy trap or a {@code valueOf} reaching this method again would overwrite the
+     * outer call's arguments.</strong> Filling the buffer only reads from the value stack, so the window is closed
+     * today; the hazard is that a future reordering of argument evaluation reopens it silently, with a wrong answer
+     * rather than a crash.
+     *
+     * @param argCount
+     *            the number of arguments the caller is about to fill in
+     * @return a buffer of at least {@code argCount} slots
+     */
+    JSValue[] borrowArgsBuffer(int argCount) {
+        if (argCount == 0) {
+            return JSValue.NO_ARGS;
+        }
+        if (argCount <= SMALL_ARGS_BUFFER_SIZE) {
+            return smallArgsBuffer;
+        }
+        return new JSValue[argCount];
+    }
+
+    JSValue[] buildApplyArguments(JSValue argsArrayValue, boolean allowNullOrUndefined) {
+        if (allowNullOrUndefined && argsArrayValue.isNullOrUndefined()) {
+            return JSValue.NO_ARGS;
+        }
+        return JSCall.argumentsFromArrayLike(context, argsArrayValue);
+    }
+
+    private boolean captureConstructorException(JSContext realm) {
+        if (!realm.hasPendingException()) {
+            return false;
+        }
+        if (realm != context) {
+            context.setPendingException(realm.takePendingException());
+        }
+        return true;
+    }
+
+    /**
+     * Convert an engine error that escaped an opcode handler into {@link #pendingException} so the interpreter loop can
+     * route it to the script's own catch handlers.
+     * <p>
+     * Only the three JS error carriers are converted. A bare {@link NullPointerException} or {@link ClassCastException}
+     * is an engine defect, not a script error, so it is left to propagate and be reported as an internal engine error.
+     *
+     * @param e
+     *            the exception that escaped the handler
+     * @return true when the exception became a pending exception, false when it must propagate
+     */
+    boolean captureHandlerException(RuntimeException e) {
+        if (e instanceof JSVirtualMachineException vmException) {
+            captureVMException(vmException);
+            return true;
+        }
+        if (e instanceof JSException jsException) {
+            JSValue errorValue = jsException.getErrorValue();
+            pendingException = errorValue != null
+                    ? errorValue
+                    : context.throwError(
+                            jsException.getMessage() != null ? jsException.getMessage() : "Unhandled exception");
+            context.clearPendingException();
+            return true;
+        }
+        if (e instanceof JSErrorException errorException) {
+            pendingException = context.throwError(errorException);
+            context.clearPendingException();
+            return true;
+        }
+        return false;
+    }
+
+    void capturePendingException() {
+        if (pendingException == null && context.hasPendingException()) {
+            pendingException = context.getPendingException();
+        }
+    }
+
+    /**
+     * Take the error a store into an object left pending. A failed assignment in strict code raises its TypeError in
+     * the running realm, which is this VM's ({@link JSContext#getRunningContext()}), so it is taken from there as it
+     * is. An error an object of another realm raised from its own internals, such as an array's
+     * {@code RangeError: Invalid array length}, is pending in that realm; the engine creates such an error in the
+     * running realm, as V8 does, so it is created again here by name and message. No script error reaches the other
+     * realm's slot: a setter's or a trap's error is pending where the call left it, in the running realm.
+     *
+     * @param sourceContext
+     *            the realm of the object stored into
+     */
+    void capturePendingExceptionFromContext(JSContext sourceContext) {
+        if (sourceContext != null && sourceContext != context && sourceContext.hasPendingException()) {
+            JSValue sourceException = sourceContext.takePendingException();
+            if (sourceException instanceof JSError sourceError) {
+                pendingException = context.throwError(sourceError.getErrorName(), sourceError.getMessage().value());
+                context.clearPendingException();
+            } else {
+                pendingException = sourceException;
+            }
+            return;
+        }
+        if (context.hasPendingException()) {
+            pendingException = context.takePendingException();
+        }
+    }
+
+    /**
+     * Convert a JSVirtualMachineException to a pendingException so the VM's JS exception handling mechanism (catch
+     * handlers on the value stack) can process it.
+     */
+    void captureVMException(JSVirtualMachineException e) {
+        pendingException = e.getThrownValue();
+        if (pendingException == null) {
+            pendingException = context.hasPendingException()
+                    ? context.getPendingException()
+                    : context.throwError(e.getMessage() != null ? e.getMessage() : "Unhandled exception");
+        }
+        context.clearPendingException();
+    }
+
+    /**
+     * Check whether the host wants this evaluation to stop.
+     * <p>
+     * Both the deadline and {@link JSRuntime#shouldInterrupt()} raise a {@link JSTerminationException} so a script
+     * cannot keep itself alive by wrapping its own loop in {@code try}/{@code catch}.
+     *
+     * @throws JSTerminationException
+     *             when the deadline has passed or the host asked to interrupt
+     */
+    public void checkExecutionInterrupt() {
+        // nanoTime readings are compared by difference: they may be negative, and may wrap.
+        if (executionDeadlineNanoTime != NO_EXECUTION_DEADLINE && System.nanoTime() - executionDeadlineNanoTime >= 0) {
+            throw new JSTerminationException("execution timeout");
+        }
+        if (context.getRuntime().shouldInterrupt()) {
+            throw new JSTerminationException("execution interrupted");
+        }
+    }
+
+    void checkExecutionInterruptForExecute() {
+        if (--interruptCounter <= 0) {
+            interruptCounter = INTERRUPT_CHECK_INTERVAL;
+            checkExecutionInterrupt();
+        }
+    }
+
+    public void checkExecutionInterruptForNative() {
+        checkExecutionInterruptForExecute();
+    }
+
+    /**
+     * Clear the pending exception in the VM. This is needed when an async function catches an exception.
      */
     public void clearPendingException() {
         this.pendingException = null;
     }
 
+    JSValue constructFunction(JSFunction function, JSValue[] args, JSValue newTarget) {
+        if (function instanceof JSBoundFunction boundFunction) {
+            JSFunction targetFunction = boundFunction.getTarget();
+            if (!JSTypeChecking.isConstructor(targetFunction)) {
+                context.throwTypeError(boundFunction.getName() + " is not a constructor");
+                return JSUndefined.INSTANCE;
+            }
+            JSValue adjustedNewTarget = newTarget == function ? targetFunction : newTarget;
+            return constructFunction(targetFunction, boundFunction.prependBoundArgs(args), adjustedNewTarget);
+        }
+        JSConstructorType constructorType = function.getConstructorType();
+        if (constructorType == null) {
+            JSValue result = JSCall.constructOrdinary(context, function, args, newTarget);
+            return context.hasPendingException() ? null : result;
+        }
+
+        JSContext constructorContext = function.getRealmContext() != null ? function.getRealmContext() : context;
+        JSObject preResolvedPrototype = null;
+        if (isErrorConstructorType(constructorType) && newTarget instanceof JSObject newTargetObject) {
+            preResolvedPrototype = resolveConstructorPrototype(constructorContext, function, newTargetObject);
+            if (captureConstructorException(constructorContext)) {
+                return null;
+            }
+        }
+
+        JSValue result;
+        JSValue savedNewTarget = context.getConstructorNewTarget();
+        JSValue savedConstructorContextNewTarget = null;
+        JSValue savedNativeConstructorContextNewTarget = constructorContext.getNativeConstructorNewTarget();
+        context.setConstructorNewTarget(newTarget);
+        if (constructorContext != context) {
+            savedConstructorContextNewTarget = constructorContext.getConstructorNewTarget();
+            constructorContext.setConstructorNewTarget(newTarget);
+        }
+        constructorContext.setNativeConstructorNewTarget(newTarget);
+        try {
+            result = constructorType.create(constructorContext, args);
+        } catch (JSErrorException e) {
+            context.throwError(e);
+            return null;
+        } finally {
+            constructorContext.setNativeConstructorNewTarget(savedNativeConstructorContextNewTarget);
+            if (constructorContext != context) {
+                constructorContext.setConstructorNewTarget(savedConstructorContextNewTarget);
+            }
+            context.setConstructorNewTarget(savedNewTarget);
+        }
+        if (constructorContext != context && constructorContext.hasPendingException()) {
+            context.setPendingException(constructorContext.getPendingException());
+            constructorContext.clearPendingException();
+        }
+        if (context.hasPendingException()) {
+            return null;
+        }
+
+        // Resolve the prototype from newTarget after constructor argument processing
+        // except for Error constructors where spec-observable ordering requires
+        // newTarget.prototype lookup before message coercion.
+        if (result instanceof JSObject jsObject && !jsObject.isProxy()) {
+            JSObject resolvedPrototype = preResolvedPrototype;
+            if (resolvedPrototype == null && newTarget instanceof JSObject newTargetObject) {
+                resolvedPrototype = resolveConstructorPrototype(constructorContext, function, newTargetObject);
+                if (captureConstructorException(constructorContext)) {
+                    return null;
+                }
+            }
+            if (resolvedPrototype != null) {
+                jsObject.setPrototype(resolvedPrototype);
+            } else {
+                constructorContext.transferPrototype(jsObject, function);
+            }
+            if (jsObject instanceof JSDataView dataView && !dataView.validateConstructorState(context)) {
+                return null;
+            }
+        }
+        return result;
+    }
+
+    public JSPromise consumeAwaitSuspensionPromise() {
+        JSPromise promise = awaitSuspensionPromise;
+        awaitSuspensionPromise = null;
+        return promise;
+    }
+
+    void copyDataProperties(JSValue targetValue, JSValue sourceValue, JSValue excludeListValue) {
+        if (!(targetValue instanceof JSObject targetObject)) {
+            throw new JSVirtualMachineException(context.throwTypeError("copy target must be an object"));
+        }
+        if (sourceValue == null || sourceValue.isNullOrUndefined()) {
+            return;
+        }
+
+        JSObject sourceObject = toObject(sourceValue);
+        if (sourceObject == null) {
+            return;
+        }
+
+        Set<JSPropertyKey> excludedKeys = null;
+        if (excludeListValue instanceof JSArray excludeArray) {
+            excludedKeys = new HashSet<>();
+            for (int i = 0; i < excludeArray.getLength(); i++) {
+                excludedKeys.add(JSPropertyKey.fromValue(context, excludeArray.get(i)));
+            }
+        } else if (excludeListValue instanceof JSObject excludeObject) {
+            excludedKeys = new HashSet<>();
+            Collections.addAll(excludedKeys, excludeObject.ownPropertyKeys());
+        } else if (excludeListValue != null && !excludeListValue.isNullOrUndefined()) {
+            excludedKeys = new HashSet<>();
+            excludedKeys.add(JSPropertyKey.fromValue(context, excludeListValue));
+        }
+
+        for (JSPropertyKey key : sourceObject.getOwnPropertyKeys()) {
+            if (isExcludedPropertyKey(excludedKeys, key)) {
+                continue;
+            }
+            JSPropertyDescriptor descriptor = sourceObject.getOwnPropertyDescriptor(key);
+            if (descriptor == null || !descriptor.isEnumerable()) {
+                continue;
+            }
+            JSValue propertyValue = sourceObject.get(key);
+            if (context.hasPendingException()) {
+                pendingException = context.takePendingException();
+                return;
+            }
+            // ES2024 7.3.25 CopyDataProperties step 4.c.ii is CreateDataPropertyOrThrow, an own
+            // property definition. Using [[Set]] here would consult the target's prototype chain,
+            // so an Object.prototype setter or non-writable data property would intercept the copy
+            // and the property would never land on the result object.
+            boolean created = targetObject.createDataProperty(key, propertyValue);
+            if (context.hasPendingException()) {
+                pendingException = context.takePendingException();
+                return;
+            }
+            if (!created) {
+                pendingException = context
+                        .throwTypeError("Cannot create property '" + key.toPropertyString() + "' on the copy target");
+                context.clearPendingException();
+                return;
+            }
+        }
+    }
+
+    JSValue createArgumentsObject(StackFrame frame, JSFunction function, boolean mapped) {
+        JSArguments cachedArgumentsObject = frame.getArgumentsObject(mapped);
+        if (cachedArgumentsObject != null) {
+            return cachedArgumentsObject;
+        }
+
+        JSValue[] args = frame.getArguments();
+        JSArguments argumentsObject;
+        if (mapped && function != null) {
+            int formalArgCount = function.getLength();
+            int mappedCount = Math.min(args.length, formalArgCount);
+            VarRef[] mappedVarRefs = mappedCount > 0 ? new VarRef[args.length] : null;
+            for (int i = 0; i < mappedCount; i++) {
+                mappedVarRefs[i] = frame.getOrCreateLocalVarRef(i);
+            }
+            argumentsObject = new JSArguments(context, args, false, function, mappedVarRefs);
+        } else {
+            // Per ES2024 10.4.4.6 CreateUnmappedArgumentsObject: all unmapped arguments objects
+            // have ThrowTypeError accessor for callee, whether the function is strict or has
+            // non-simple parameters. Pass isStrict=true so callee uses the shared intrinsic.
+            argumentsObject = new JSArguments(context, args, true, null);
+        }
+        context.transferPrototype(argumentsObject, JSObject.NAME);
+        frame.setArgumentsObject(mapped, argumentsObject);
+        return argumentsObject;
+    }
+
+    JSObject createReferenceObject(Opcode makeRefOpcode, int refIndex, String atomName) {
+        StackFrame capturedFrame = currentFrame;
+        JSObject referenceObject = new JSObject(context);
+        JSPropertyKey key = JSPropertyKey.fromString(atomName);
+
+        JSNativeFunction getter = new JSNativeFunction(context, "get " + atomName, 0,
+                (childContext, thisArg, args) -> readReferenceValue(capturedFrame, makeRefOpcode, refIndex), false);
+        JSNativeFunction setter = new JSNativeFunction(context, "set " + atomName, 1, (childContext, thisArg, args) -> {
+            JSValue value = JSValue.argumentOrUndefined(args, 0);
+            writeReferenceValue(capturedFrame, makeRefOpcode, refIndex, value);
+            return JSUndefined.INSTANCE;
+        }, false);
+
+        referenceObject.defineProperty(key,
+                JSPropertyDescriptor.accessorDescriptor(getter, setter, JSPropertyDescriptor.AccessorState.All));
+        return referenceObject;
+    }
+
     /**
-     * Create special runtime objects based on object type.
-     * Based on QuickJS OP_SPECIAL_OBJECT opcode (quickjs.c).
+     * Create special runtime objects based on object type. Based on QuickJS OP_SPECIAL_OBJECT opcode (quickjs.c).
      *
-     * @param objectType   Type identifier (0=arguments, 1=mapped_arguments, 2=this_func, etc.)
-     * @param currentFrame Current stack frame for context
+     * @param objectType
+     *            the kind, one of the {@code BytecodeOperands.SPECIAL_OBJECT_*} values
+     * @param currentFrame
+     *            Current stack frame for context
      * @return The created special object
      */
-    private JSValue createSpecialObject(int objectType, StackFrame currentFrame) {
+    JSValue createSpecialObject(int objectType, StackFrame currentFrame) {
         switch (objectType) {
-            case 0: // SPECIAL_OBJECT_ARGUMENTS
-                // For arrow functions, walk up the call stack to find parent non-arrow function's arguments
-                // Following QuickJS: arrow functions inherit arguments from enclosing scope
-                StackFrame targetFrame = currentFrame;
-                JSFunction targetFunc = targetFrame.getFunction();
+            case BytecodeOperands.SPECIAL_OBJECT_ARGUMENTS :
+                // An arrow function never asks: it captures the arguments binding of the function it is in, as
+                // QuickJS resolves arguments to a closure variable.
+                JSFunction currentFunc = currentFrame.getFunction();
+                return createArgumentsObject(currentFrame, currentFunc, shouldUseMappedArguments(currentFunc));
 
-                // Walk up call stack while we're in arrow functions
-                while (targetFunc instanceof JSBytecodeFunction bytecodeFunc && bytecodeFunc.isArrow()) {
-                    targetFrame = targetFrame.getCaller();
-                    if (targetFrame == null) {
-                        // No parent frame, arguments is undefined (shouldn't happen in valid code)
-                        return JSUndefined.INSTANCE;
-                    }
-                    targetFunc = targetFrame.getFunction();
-                }
-
-                // Create non-mapped arguments object (strict mode or modern)
-                JSValue[] args = targetFrame.getArguments();
-                boolean isStrict = targetFunc instanceof JSBytecodeFunction func && func.isStrict();
-                // Pass the target function as callee for non-strict mode
-                return new JSArguments(context, args, isStrict, isStrict ? null : targetFunc);
-
-            case 1: // SPECIAL_OBJECT_MAPPED_ARGUMENTS
+            case BytecodeOperands.SPECIAL_OBJECT_MAPPED_ARGUMENTS :
                 // Legacy mapped arguments (shares with function parameters)
-                // For now, treat same as normal arguments
-                // TODO: Implement parameter mapping for non-strict mode
-                JSValue[] mappedArgs = currentFrame.getArguments();
                 JSFunction mappedFunc = currentFrame.getFunction();
-                return new JSArguments(context, mappedArgs, false, mappedFunc);
+                boolean canMap = mappedFunc != null
+                        && !(mappedFunc instanceof JSBytecodeFunction bytecodeFunction && bytecodeFunction.isStrict());
+                return createArgumentsObject(currentFrame, mappedFunc, canMap);
 
-            case 2: // SPECIAL_OBJECT_THIS_FUNC
-                // Return the currently executing function
-                return currentFrame.getFunction();
+            case BytecodeOperands.SPECIAL_OBJECT_THIS_FUNC :
+                // Return the currently executing function.
+                // For arrow functions and eval with super call, return the captured enclosing
+                // constructor function (e.g., for super() calls in derived constructors).
+                JSFunction thisFunc = currentFrame.getFunction();
+                if (thisFunc instanceof JSBytecodeFunction thisBf
+                        && (thisBf.isArrow() || thisBf.isEvalSuperCallAllowed())) {
+                    JSFunction activeFunc = thisBf.getCapturedActiveFunction();
+                    if (activeFunc != null) {
+                        return activeFunc;
+                    }
+                }
+                return thisFunc;
 
-            case 3: // SPECIAL_OBJECT_NEW_TARGET
-                // Return new.target (for class constructors)
-                // For now return undefined - this needs new.target tracking
-                return JSUndefined.INSTANCE;
+            case BytecodeOperands.SPECIAL_OBJECT_NEW_TARGET :
+                // Return new.target.
+                // Propagated from constructor invocation paths (new / Reflect.construct).
+                return currentFrame.getNewTarget();
 
-            case 4: // SPECIAL_OBJECT_HOME_OBJECT
+            case BytecodeOperands.SPECIAL_OBJECT_HOME_OBJECT :
                 // Return the home object for super property access
-                // For now return undefined - needs super tracking
-                return JSUndefined.INSTANCE;
+                JSObject homeObject = currentFrame.getFunction().getHomeObject();
+                return homeObject != null ? homeObject : JSUndefined.INSTANCE;
 
-            case 5: // SPECIAL_OBJECT_VAR_OBJECT
-                // Return the variable object (for with statement)
-                // For now return undefined
-                return JSUndefined.INSTANCE;
+            case BytecodeOperands.SPECIAL_OBJECT_NULL_PROTOTYPE :
+                return new JSObject(context);
 
-            case 6: // SPECIAL_OBJECT_IMPORT_META
-                // Return import.meta object for ES6 modules
-                // For now return undefined - needs module support
-                return JSUndefined.INSTANCE;
+            case BytecodeOperands.SPECIAL_OBJECT_DISPOSE_CAPABILITY :
+                return context.createJSDisposeCapability();
 
-            default:
-                throw new JSVirtualMachineException("Unknown special object type: " + objectType);
+            case BytecodeOperands.SPECIAL_OBJECT_VAR_OBJECT :
+                // Only direct eval code asks for it, for the functions whose var bindings a catch parameter hides.
+                return currentFrame.getFunction().getEvalEnvironment().getVariableObject(context);
+
+            case BytecodeOperands.SPECIAL_OBJECT_IMPORT_META :
+                String filename = null;
+                JSFunction activeFunction = currentFrame.getFunction();
+                if (activeFunction != null) {
+                    filename = activeFunction.getImportMetaFilename();
+                }
+                if (filename == null || filename.isEmpty()) {
+                    JSStackFrame scriptFrame = context.getCurrentStackFrame();
+                    filename = scriptFrame != null ? scriptFrame.filename() : null;
+                }
+                return context.createImportMetaObject(filename);
+
+            default :
+                throw new JSEngineInvariantException("Unknown special object type: " + objectType);
+        }
+    }
+
+    JSGeneratorState.ResumeRecord currentGeneratorResumeRecord() {
+        return generatorResumeIndex < generatorResumeRecords.size()
+                ? generatorResumeRecords.get(generatorResumeIndex)
+                : null;
+    }
+
+    void ensureConstantObjectPrototype(JSObject object) {
+        if (!object.markConstantPrototypeInitialized()) {
+            return;
+        }
+
+        if (object instanceof JSArray) {
+            context.transferPrototype(object, JSArray.NAME);
+        } else if (object instanceof JSRegExp) {
+            context.transferPrototype(object, JSRegExp.NAME);
+        }
+
+        // Template objects may contain nested constant objects (e.g. template.raw array).
+        for (JSPropertyKey key : object.getOwnPropertyKeys()) {
+            JSPropertyDescriptor descriptor = object.getOwnPropertyDescriptor(key);
+            if (descriptor == null || !descriptor.hasValue()) {
+                continue;
+            }
+            JSValue value = descriptor.getValue();
+            if (value instanceof JSObject nestedObject) {
+                ensureConstantObjectPrototype(nestedObject);
+            }
         }
     }
 
@@ -153,2334 +619,679 @@ public final class VirtualMachine {
      * Execute a bytecode function.
      */
     public JSValue execute(JSBytecodeFunction function, JSValue thisArg, JSValue[] args) {
-        // Save the current value stack position
-        // This ensures that nested function calls don't corrupt the caller's stack
-        int savedStackTop = valueStack.getStackTop();
+        return execute(function, thisArg, args, args.length, JSUndefined.INSTANCE);
+    }
 
-        // Save and set strict mode based on function
-        // Following QuickJS: each function has its own strict mode flag
-        boolean savedStrictMode = context.isStrictMode();
-        if (function.isStrict()) {
-            context.enterStrictMode();
-        } else {
-            context.exitStrictMode();
+    /**
+     * Execute a bytecode function with an explicit argument count. When args comes from a reusable buffer, argCount may
+     * be less than args.length.
+     */
+    public JSValue execute(JSBytecodeFunction function, JSValue thisArg, JSValue[] args, int argCount,
+            JSValue newTarget) {
+        // The runtime records the realm whose code is running, for the proxy traps and getters that run without being
+        // told who called them. Entering code of another realm, even this VM's again under one of another realm's
+        // activations, records this realm until the activation leaves.
+        JSRuntime runtime = context.getRuntime();
+        JSContext previousExecutingContext = runtime.getCurrentExecutingContext();
+        boolean entersRealm = previousExecutingContext != context;
+        if (entersRealm) {
+            runtime.setCurrentExecutingContext(context);
         }
-
-        // Create new stack frame
-        StackFrame frame = new StackFrame(function, thisArg, args, currentFrame);
-        StackFrame previousFrame = currentFrame;
-        currentFrame = frame;
-
+        // execute() is re-entrant: opcode handlers, native functions and proxy traps all call it.
+        // Clearing the exception state unconditionally on entry destroyed any exception a native
+        // callee had set immediately before invoking a bytecode function, and a nested activation
+        // stamped on the outer one's in-flight state. Save it and put it back on the way out.
+        JSValue callerPendingException = pendingException;
+        JSValue callerContextException = context.getPendingException();
         try {
-            Bytecode bytecode = function.getBytecode();
-            // Disassemble bytecode for diagnostics
-            try {
-                if (DEBUG) {
-                    System.out.println("=== DISASSEMBLY for function: " + function + " length=" + bytecode.getLength() + " locals=" + bytecode.getLocalCount());
-                    int dpc = 0;
-                    while (dpc < bytecode.getLength()) {
-                        int code = bytecode.readOpcode(dpc);
-                        Opcode dop = Opcode.fromInt(code);
-                        String extra = "";
-                        int size = dop.getSize();
-                        if (size == 5) {
-                            int u32 = bytecode.readU32(dpc + 1);
-                            extra = " " + u32;
-                        } else if (size == 3) {
-                            int u16 = bytecode.readU16(dpc + 1);
-                            extra = " " + u16;
-                        } else if (size == 2) {
-                            int u8 = bytecode.readU8(dpc + 1);
-                            extra = " " + u8;
-                        }
-                        System.out.println(String.format("%04d: %s%s", dpc, dop.name(), extra));
-                        dpc += size;
-                    }
-                    System.out.println("=== END DISASSEMBLY");
-                }
-            } catch (Throwable t) {
-                // ignore disassembly errors
+            if (callerPendingException != null) {
+                pendingException = null;
             }
-            int pc = 0;
-
-            // Main execution loop
-            while (true) {
-                // Keep current frame program counter updated for diagnostics
-                if (currentFrame != null) {
-                    try {
-                        currentFrame.setProgramCounter(pc);
-                    } catch (Throwable ignored) {
-                        // ignore
+            if (callerContextException != null) {
+                context.clearPendingException();
+            }
+            // A tail call retires the current frame. Calls within this realm reuse the same Java frame.
+            tailCallLoop : while (true) {
+                JSGeneratorState generatorStateForExecution = activeGeneratorState;
+                boolean resumeGeneratorExecution = generatorStateForExecution != null
+                        && generatorStateForExecution.getFunction() == function
+                        && generatorStateForExecution.hasSuspendedExecutionState()
+                        && generatorStateForExecution.hasPendingResumeRecord();
+                // Check the depth before changing strict mode or eliding a recursive frame. A resumed generator
+                // continues an existing frame.
+                if (!resumeGeneratorExecution && currentFrame != null) {
+                    if (currentFrame.getFrameDepth() >= context.getMaxCallDepth()) {
+                        throw new JSVirtualMachineException(
+                                context.throwRangeError("Maximum call stack size exceeded"));
+                    }
+                    if (function == currentFrame.getFunction()) {
+                        JSValue result = interpreter.tryRecursiveReturn(function, args, argCount);
+                        if (result != null) {
+                            lastConstructorThisArg = thisArg;
+                            return result;
+                        }
                     }
                 }
-                if (pendingException != null) {
-                    // QuickJS-style exception handling: unwind stack looking for catch offset
-                    JSValue exception = pendingException;
-                    pendingException = null;
+                // Save the current caller stack position so function exit can restore it.
+                int callerStackTop = valueStack.getStackTop();
+                // Always use callerStackTop as the frame's operand stack base.
+                // For resumed generators, the suspended stack values are relative and
+                // will be correctly placed at the current caller position. Using the
+                // original suspended stackBase would write into the caller's stack
+                // region when the generator is resumed at a different call depth.
+                int frameStackBase = callerStackTop;
+                int restoreStackTop = callerStackTop;
 
-                    // Unwind the stack looking for a CatchOffset marker
-                    // Only unwind within the current function's stack frame (QuickJS: while (sp > stack_buf))
-                    boolean foundHandler = false;
-                    while (valueStack.getStackTop() > savedStackTop) {
-                        JSStackValue val = valueStack.popStackValue();
-                        if (val instanceof JSCatchOffset catchOffset) {
-                            // Found catch handler - push exception and jump to it
-                            valueStack.push(exception);
-                            pc = catchOffset.offset();
-                            foundHandler = true;
-                            context.clearPendingException();
-                            break;
-                        }
-                    }
-
-                    if (!foundHandler) {
-                        // No handler found - propagate exception
-                        currentFrame = previousFrame;
-                        if (exception instanceof JSError jsError) {
-                            throw new JSVirtualMachineException(jsError);
-                        }
-                        // Safely convert exception to string without calling JavaScript methods
-                        // to avoid issues when already in exception state
-                        String exceptionMessage = safeExceptionToString(context, exception);
-                        throw new JSVirtualMachineException("Unhandled exception: " + exceptionMessage);
-                    }
-
-                    // Continue execution at catch handler
-                    continue;
+                // Save and set strict mode based on function
+                // Following QuickJS: each function has its own strict mode flag
+                boolean savedStrictMode = context.isStrictMode();
+                if (function.isStrict()) {
+                    context.enterStrictMode();
+                } else {
+                    context.exitStrictMode();
                 }
 
-                int opcode = bytecode.readOpcode(pc);
-                Opcode op = Opcode.fromInt(opcode);
-                switch (op) {
-                    // ==================== Constants and Literals ====================
-                    case INVALID -> throw new JSVirtualMachineException("Invalid opcode at PC " + pc);
-                    case PUSH_I32 -> {
-                        valueStack.push(new JSNumber(bytecode.readI32(pc + 1)));
-                        pc += op.getSize();
+                // Create or restore stack frame
+                StackFrame frame = resumeGeneratorExecution
+                        ? generatorStateForExecution.getSuspendedFrame()
+                        : new StackFrame(function, thisArg, args, argCount, currentFrame, newTarget, callerStackTop);
+                if (!resumeGeneratorExecution) {
+                    if (currentFrame != null && currentFrame == nativeCallFrame) {
+                        frame.markEnteredThroughNative();
                     }
-                    case PUSH_CONST -> {
-                        int constIndex = bytecode.readU32(pc + 1);
-                        JSValue constValue = bytecode.getConstants()[constIndex];
+                    // For derived constructors, set up this TDZ tracking via shared VarRef
+                    if (function.isDerivedConstructor()) {
+                        frame.setDerivedThisRef(new VarRef(UNINITIALIZED_MARKER));
+                    } else if (function.isArrow() && function.getCapturedDerivedThisRef() != null) {
+                        frame.setDerivedThisRef(function.getCapturedDerivedThisRef());
+                    } else if (function.isEvalSuperCallAllowed() && function.getCapturedDerivedThisRef() != null) {
+                        frame.setDerivedThisRef(function.getCapturedDerivedThisRef());
+                    }
+                }
+                StackFrame previousFrame = currentFrame;
+                currentFrame = frame;
 
-                        // Initialize prototype chain for functions
-                        if (constValue instanceof JSFunction func) {
-                            func.initializePrototypeChain(context);
-                        }
-
-                        // Set prototype for RegExp objects created from literals
-                        if (constValue instanceof JSRegExp regexp) {
-                            context.transferPrototype(regexp, JSRegExp.NAME);
-                        }
-
-                        valueStack.push(constValue);
-                        debugDumpStack("AFTER_PUSH_CONST", pc, 6);
-                        pc += op.getSize();
-                    }
-                    case PRIVATE_SYMBOL -> {
-                        // Create a unique private symbol for a private class field
-                        // Reads: atom (field name)
-                        // Result: pushes new symbol onto stack
-                        int fieldNameAtom = bytecode.readU32(pc + 1);
-                        String fieldName = bytecode.getAtoms()[fieldNameAtom];
-
-                        // Create a unique symbol with the field name as description
-                        // Each private field gets its own unique symbol
-                        JSSymbol privateSymbol = new JSSymbol(fieldName);
-
-                        valueStack.push(privateSymbol);
-                        pc += op.getSize();
-                    }
-                    case FCLOSURE -> {
-                        // Load function from constant pool and create closure
-                        int funcIndex = bytecode.readU32(pc + 1);
-                        JSValue funcValue = bytecode.getConstants()[funcIndex];
-                        // Initialize the function's prototype chain to inherit from Function.prototype
-                        if (funcValue instanceof JSFunction func) {
-                            func.initializePrototypeChain(context);
-                        }
-                        // The function is already a JSBytecodeFunction, just push it
-                        valueStack.push(funcValue);
-                        pc += op.getSize();
-                    }
-                    case UNDEFINED -> {
-                        valueStack.push(JSUndefined.INSTANCE);
-                        pc += op.getSize();
-                    }
-                    case NULL -> {
-                        valueStack.push(JSNull.INSTANCE);
-                        pc += op.getSize();
-                    }
-                    case PUSH_THIS -> {
-                        valueStack.push(currentFrame.getThisArg());
-                        pc += op.getSize();
-                    }
-                    case PUSH_FALSE -> {
-                        valueStack.push(JSBoolean.FALSE);
-                        pc += op.getSize();
-                    }
-                    case PUSH_TRUE -> {
-                        valueStack.push(JSBoolean.TRUE);
-                        pc += op.getSize();
-                    }
-                    case SPECIAL_OBJECT -> {
-                        // SPECIAL_OBJECT creates special runtime objects
-                        // Opcode format: SPECIAL_OBJECT type (1 byte for opcode + 1 byte for type)
-                        int objectType = bytecode.readU8(pc + 1);
-                        JSValue specialObj = createSpecialObject(objectType, currentFrame);
-                        valueStack.push(specialObj);
-                        pc += op.getSize();
-                    }
-                    case REST -> {
-                        // REST creates an array from remaining arguments
-                        // Used at the start of functions with rest parameters (...args)
-                        // Opcode format: REST first (1 byte for opcode + 2 bytes for u16)
-                        // Reads the index of the first rest parameter
-                        int first = bytecode.readU16(pc + 1);
-                        JSValue[] funcArgs = currentFrame.getArguments();
-                        int argc = funcArgs.length;
-
-                        // Determine how many arguments to include in the rest array
-                        // If first >= argc, create empty array
-                        int restStart = Math.min(first, argc);
-                        int restCount = argc - restStart;
-
-                        // Create array from remaining arguments
-                        JSValue[] restArgs = new JSValue[restCount];
-                        System.arraycopy(funcArgs, restStart, restArgs, 0, restCount);
-
-                        JSArray restArray = context.createJSArray(restArgs);
-                        valueStack.push(restArray);
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Stack Manipulation ====================
-                    case DROP -> {
-                        valueStack.pop();
-                        debugDumpStack("AFTER_DROP", pc, 6);
-                        pc += op.getSize();
-                    }
-                    case NIP -> {
-                        JSValue top = valueStack.pop();
-                        valueStack.pop();
-                        valueStack.push(top);
-                        debugDumpStack("AFTER_NIP", pc, 6);
-                        pc += op.getSize();
-                    }
-                    case DUP -> {
-                        valueStack.push(valueStack.peek(0));
-                        pc += op.getSize();
-                    }
-                    case DUP1 -> {
-                        // a b -> a a b (duplicate the value at offset 1)
-                        valueStack.push(valueStack.peek(1));
-                        pc += op.getSize();
-                    }
-                    case DUP2 -> {
-                        valueStack.push(valueStack.peek(1));
-                        valueStack.push(valueStack.peek(1));
-                        pc += op.getSize();
-                    }
-                    case INSERT2 -> {
-                        // INSERT2: [a, b] -> [b, a, b]
-                        // Duplicate top and insert below second element
-                        JSValue top = valueStack.peek(0);
-                        JSValue second = valueStack.peek(1);
-                        valueStack.pop();  // Remove original top
-                        valueStack.pop();  // Remove second
-                        valueStack.push(top);
-                        valueStack.push(second);
-                        valueStack.push(top);
-                        pc += op.getSize();
-                    }
-                    case INSERT3 -> {
-                        // INSERT3: [a, b, c] -> [c, a, b, c]
-                        // Duplicate top and insert below third element
-                        JSValue top = valueStack.peek(0);
-                        JSValue second = valueStack.peek(1);
-                        JSValue third = valueStack.peek(2);
-                        valueStack.pop();  // Remove original top
-                        valueStack.pop();  // Remove second
-                        valueStack.pop();  // Remove third
-                        valueStack.push(top);
-                        valueStack.push(third);
-                        valueStack.push(second);
-                        valueStack.push(top);
-                        pc += op.getSize();
-                    }
-                    case INSERT4 -> {
-                        // INSERT4: [a, b, c, d] -> [d, a, b, c, d]
-                        // Duplicate top and insert below fourth element
-                        JSValue top = valueStack.peek(0);
-                        JSValue second = valueStack.peek(1);
-                        JSValue third = valueStack.peek(2);
-                        JSValue fourth = valueStack.peek(3);
-                        valueStack.pop();  // Remove original top
-                        valueStack.pop();  // Remove second
-                        valueStack.pop();  // Remove third
-                        valueStack.pop();  // Remove fourth
-                        valueStack.push(top);
-                        valueStack.push(fourth);
-                        valueStack.push(third);
-                        valueStack.push(second);
-                        valueStack.push(top);
-                        pc += op.getSize();
-                    }
-                    case SWAP -> {
-                        JSValue v1 = valueStack.pop();
-                        JSValue v2 = valueStack.pop();
-                        valueStack.push(v1);
-                        valueStack.push(v2);
-                        // After SWAP in a method call, we're evaluating arguments
-                        // Lock property access tracking to preserve the callee's property chain
-                        propertyAccessLock = true;
-                        pc += op.getSize();
-                    }
-                    case ROT3L -> {
-                        JSValue a = valueStack.pop();
-                        JSValue b = valueStack.pop();
-                        JSValue c = valueStack.pop();
-                        valueStack.push(b);
-                        valueStack.push(a);
-                        valueStack.push(c);
-                        pc += op.getSize();
-                    }
-                    case ROT3R -> {
-                        JSValue a = valueStack.pop();
-                        JSValue b = valueStack.pop();
-                        JSValue c = valueStack.pop();
-                        valueStack.push(a);
-                        valueStack.push(c);
-                        valueStack.push(b);
-                        pc += op.getSize();
-                    }
-                    case SWAP2 -> {
-                        // SWAP2: [a, b, c, d] -> [c, d, a, b]
-                        // Exchanges bottom 2 with top 2
-                        JSValue d = valueStack.pop();
-                        JSValue c = valueStack.pop();
-                        JSValue b = valueStack.pop();
-                        JSValue a = valueStack.pop();
-                        valueStack.push(c);
-                        valueStack.push(d);
-                        valueStack.push(a);
-                        valueStack.push(b);
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Arithmetic Operations ====================
-                    case ADD -> {
-                        handleAdd();
-                        pc += op.getSize();
-                    }
-                    case SUB -> {
-                        handleSub();
-                        pc += op.getSize();
-                    }
-                    case MUL -> {
-                        handleMul();
-                        pc += op.getSize();
-                    }
-                    case DIV -> {
-                        handleDiv();
-                        pc += op.getSize();
-                    }
-                    case MOD -> {
-                        handleMod();
-                        pc += op.getSize();
-                    }
-                    case EXP -> {
-                        handleExp();
-                        pc += op.getSize();
-                    }
-                    case PLUS -> {
-                        handlePlus();
-                        pc += op.getSize();
-                    }
-                    case NEG -> {
-                        handleNeg();
-                        pc += op.getSize();
-                    }
-                    case INC -> {
-                        handleInc();
-                        pc += op.getSize();
-                    }
-                    case DEC -> {
-                        handleDec();
-                        pc += op.getSize();
-                    }
-                    case POST_INC -> {
-                        handlePostInc();
-                        pc += op.getSize();
-                    }
-                    case POST_DEC -> {
-                        handlePostDec();
-                        pc += op.getSize();
-                    }
-                    case PERM3 -> {
-                        // PERM3: [a, b, c] -> [b, a, c] (QuickJS: obj a b -> a obj b)
-                        JSValue c = valueStack.pop();
-                        JSValue b = valueStack.pop();
-                        JSValue a = valueStack.pop();
-                        valueStack.push(b);
-                        valueStack.push(a);
-                        valueStack.push(c);
-                        pc += op.getSize();
-                    }
-                    case PERM4 -> {
-                        // PERM4: [a, b, c, d] -> [c, a, b, d] (QuickJS: obj prop a b -> a obj prop b)
-                        JSValue d = valueStack.pop();
-                        JSValue c = valueStack.pop();
-                        JSValue b = valueStack.pop();
-                        JSValue a = valueStack.pop();
-                        valueStack.push(c);
-                        valueStack.push(a);
-                        valueStack.push(b);
-                        valueStack.push(d);
-                        pc += op.getSize();
-                    }
-                    case PERM5 -> {
-                        // PERM5: [a, b, c, d, e] -> [d, a, b, c, e] (QuickJS: this obj prop a b -> a this obj prop b)
-                        JSValue e = valueStack.pop();
-                        JSValue d = valueStack.pop();
-                        JSValue c = valueStack.pop();
-                        JSValue b = valueStack.pop();
-                        JSValue a = valueStack.pop();
-                        valueStack.push(d);
-                        valueStack.push(a);
-                        valueStack.push(b);
-                        valueStack.push(c);
-                        valueStack.push(e);
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Bitwise Operations ====================
-                    case SHL -> {
-                        handleShl();
-                        pc += op.getSize();
-                    }
-                    case SAR -> {
-                        handleSar();
-                        pc += op.getSize();
-                    }
-                    case SHR -> {
-                        handleShr();
-                        pc += op.getSize();
-                    }
-                    case AND -> {
-                        handleAnd();
-                        pc += op.getSize();
-                    }
-                    case OR -> {
-                        handleOr();
-                        pc += op.getSize();
-                    }
-                    case XOR -> {
-                        handleXor();
-                        pc += op.getSize();
-                    }
-                    case NOT -> {
-                        handleNot();
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Comparison Operations ====================
-                    case EQ -> {
-                        handleEq();
-                        pc += op.getSize();
-                    }
-                    case NEQ -> {
-                        handleNeq();
-                        pc += op.getSize();
-                    }
-                    case STRICT_EQ -> {
-                        handleStrictEq();
-                        pc += op.getSize();
-                    }
-                    case STRICT_NEQ -> {
-                        handleStrictNeq();
-                        pc += op.getSize();
-                    }
-                    case LT -> {
-                        handleLt();
-                        pc += op.getSize();
-                    }
-                    case LTE -> {
-                        handleLte();
-                        pc += op.getSize();
-                    }
-                    case GT -> {
-                        handleGt();
-                        pc += op.getSize();
-                    }
-                    case GTE -> {
-                        handleGte();
-                        pc += op.getSize();
-                    }
-                    case INSTANCEOF -> {
-                        handleInstanceof();
-                        pc += op.getSize();
-                    }
-                    case IN -> {
-                        handleIn();
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Logical Operations ====================
-                    case LOGICAL_NOT -> {
-                        handleLogicalNot();
-                        pc += op.getSize();
-                    }
-                    case LOGICAL_AND -> {
-                        handleLogicalAnd();
-                        pc += op.getSize();
-                    }
-                    case LOGICAL_OR -> {
-                        handleLogicalOr();
-                        pc += op.getSize();
-                    }
-                    case NULLISH_COALESCE -> {
-                        handleNullishCoalesce();
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Variable Access ====================
-                    case GET_VAR -> {
-                        int getVarAtom = bytecode.readU32(pc + 1);
-                        String getVarName = bytecode.getAtoms()[getVarAtom];
-                        JSValue varValue = context.getGlobalObject().get(PropertyKey.fromString(getVarName));
-                        // Start tracking property access from variable name (unless locked)
-                        if (!propertyAccessLock) {
-                            resetPropertyAccessTracking();
-                            propertyAccessChain.append(getVarName);
-                        }
-                        // Diagnostic: log GET_VAR name and value
-                        if (DEBUG) {
-                            System.out.println("GET_VAR " + getVarName + " -> " + (varValue == null ? "null" : varValue.getClass().getSimpleName() + "(" + varValue + ")"));
-                        }
-                        valueStack.push(varValue);
-                        pc += op.getSize();
-                    }
-                    case PUT_VAR -> {
-                        int putVarAtom = bytecode.readU32(pc + 1);
-                        String putVarName = bytecode.getAtoms()[putVarAtom];
-                        JSValue putValue = valueStack.pop();
-                        context.getGlobalObject().set(PropertyKey.fromString(putVarName), putValue);
-                        // Diagnostic: log PUT_VAR name and value class for debugging
-                        if (DEBUG) {
-                            System.out.println("PUT_VAR " + putVarName + " <- " + (putValue == null ? "null" : putValue.getClass().getSimpleName() + "(" + putValue + ")"));
-                        }
-                        pc += op.getSize();
-                    }
-                    case SET_VAR -> {
-                        int setVarAtom = bytecode.readU32(pc + 1);
-                        String setVarName = bytecode.getAtoms()[setVarAtom];
-                        JSValue setValue = valueStack.peek(0);
-                        context.getGlobalObject().set(PropertyKey.fromString(setVarName), setValue);
-                        if (DEBUG) {
-                            System.out.println("SET_VAR " + setVarName + " <- " + (setValue == null ? "null" : setValue.getClass().getSimpleName() + "(" + setValue + ")"));
-                        }
-                        pc += op.getSize();
-                    }
-                    case GET_LOCAL -> {
-                        int getLocalIndex = bytecode.readU16(pc + 1);
-                        JSValue localValue = currentFrame.getLocals()[getLocalIndex];
-                        valueStack.push(localValue);
-                        pc += op.getSize();
-                    }
-                    case PUT_LOCAL -> {
-                        int putLocalIndex = bytecode.readU16(pc + 1);
-                        debugDumpStack("BEFORE_PUT_LOCAL", pc, 8);
-                        JSValue value = valueStack.pop();
-                        currentFrame.getLocals()[putLocalIndex] = value;
-                        // Diagnostic: log local write for debugging
-                        if (DEBUG) {
-                            System.out.println("PUT_LOCAL idx=" + putLocalIndex + " <- " + (value == null ? "null" : value.getClass().getSimpleName() + "(" + value + ")"));
-                        }
-                        debugDumpStack("AFTER_PUT_LOCAL", pc, 8);
-                        pc += op.getSize();
-                    }
-                    case SET_LOCAL -> {
-                        int setLocalIndex = bytecode.readU16(pc + 1);
-                        currentFrame.getLocals()[setLocalIndex] = valueStack.peek(0);
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Property Access ====================
-                    case GET_FIELD -> {
-                        int getFieldAtom = bytecode.readU32(pc + 1);
-                        String fieldName = bytecode.getAtoms()[getFieldAtom];
-                        JSValue obj = valueStack.pop();
-
-                        // Auto-box primitives to access their prototype methods
-                        JSObject targetObj = toObject(obj);
-                        if (targetObj != null) {
-                            JSValue result = targetObj.get(PropertyKey.fromString(fieldName), context);
-                            if ("x".equals(fieldName)) {
-                                try {
-                                    boolean own = targetObj.hasOwnProperty(fieldName);
-                                    System.out.println("DEBUG_GET_FIELD field='x' targetObjClass=" + targetObj.getClass().getSimpleName() + " own=" + own + " value=" + result);
-                                } catch (Throwable t) {
-                                    // ignore diagnostics
-                                }
+                try {
+                    activateFrame(frame, previousFrame, frameStackBase, restoreStackTop, savedStrictMode,
+                            generatorStateForExecution, resumeGeneratorExecution);
+                    JSValue result = interpreter.run(frame);
+                    if (tailCallPending != null) {
+                        TailCallRequest request = tailCallPending;
+                        function = request.function();
+                        JSContext home = function.getHomeContext();
+                        if (home != null && home != context) {
+                            // The active driver can take this transfer only if it entered the frame that just retired.
+                            if (foreignTailCaller == tailCallBoundary()) {
+                                return result;
                             }
-                            // Check if getter threw an exception
-                            if (context.hasPendingException()) {
-                                pendingException = context.getPendingException();
-                                context.clearPendingException();
-                                valueStack.push(JSUndefined.INSTANCE);
-                            } else {
-                                // Track property access for better error messages (unless locked)
-                                if (!propertyAccessLock) {
-                                    if (!(propertyAccessChain.length() == 0)) {
-                                        propertyAccessChain.append('.');
-                                    }
-                                    propertyAccessChain.append(fieldName);
-                                }
-                                valueStack.push(result);
-                            }
-                        } else {
-                            resetPropertyAccessTracking();
-                            valueStack.push(JSUndefined.INSTANCE);
+                            break tailCallLoop;
                         }
-                        pc += op.getSize();
+                        tailCallPending = null;
+                        thisArg = request.receiver();
+                        args = request.args();
+                        argCount = request.argCount();
+                        newTarget = function.getCallNewTarget();
+                        continue tailCallLoop;
                     }
-                    case PUT_FIELD -> {
-                        int putFieldAtom = bytecode.readU32(pc + 1);
-                        String putFieldName = bytecode.getAtoms()[putFieldAtom];
-                        JSValue putFieldObj = valueStack.pop();
-                        // The value should be on top of the stack.
-                        JSValue putFieldValue = valueStack.peek(0);
-                        if (putFieldObj instanceof JSObject jsObj) {
-                            try {
-                                JSValue before = jsObj.get(putFieldName);
-                                jsObj.set(PropertyKey.fromString(putFieldName), putFieldValue, context);
-                                JSValue after = jsObj.get(putFieldName);
-                                if ("x".equals(putFieldName)) {
-                                    System.out.println("DEBUG_PUT_FIELD field='x' objClass=" + jsObj.getClass().getSimpleName() + " before=" + before + " after=" + after + " valueSet=" + putFieldValue);
-                                }
-                            } catch (Throwable t) {
-                                // ignore diagnostics
-                            }
-                            // Check if setter threw an exception
-                            if (context.hasPendingException()) {
-                                pendingException = context.getPendingException();
-                                context.clearPendingException();
-                            }
-                        }
-                        pc += op.getSize();
+                    return result;
+                } catch (JSVirtualMachineException | JSTerminationException e) {
+                    // Restore stack and strict mode on exception
+                    frame.closeVarRefsOnExit();
+                    restoreExecuteCallerState(restoreStackTop, previousFrame, savedStrictMode);
+                    throw e;
+                } catch (JSException e) {
+                    // Preserve thrown JS values so callers can keep the original error type and realm.
+                    frame.closeVarRefsOnExit();
+                    restoreExecuteCallerState(restoreStackTop, previousFrame, savedStrictMode);
+                    JSValue errorValue = e.getErrorValue();
+                    if (errorValue instanceof JSError jsError) {
+                        throw new JSVirtualMachineException(jsError);
                     }
-                    case GET_ARRAY_EL -> {
-                        JSValue index = valueStack.pop();
-                        JSValue arrayObj = valueStack.pop();
-
-                        // Auto-box primitives to access their prototype methods
-                        JSObject targetObj = toObject(arrayObj);
-                        if (targetObj != null) {
-                            PropertyKey key = PropertyKey.fromValue(context, index);
-                            JSValue result = targetObj.get(key, context);
-                            // Check if getter threw an exception
-                            if (context.hasPendingException()) {
-                                pendingException = context.getPendingException();
-                                context.clearPendingException();
-                                valueStack.push(JSUndefined.INSTANCE);
-                            } else {
-                                // Track property access for better error messages (unless locked)
-                                if (!propertyAccessLock) {
-                                    if (index instanceof JSString jsString) {
-                                        String propertyName = jsString.value();
-                                        if (!(propertyAccessChain.length() == 0)) {
-                                            propertyAccessChain.append('.');
-                                        }
-                                        propertyAccessChain.append(propertyName);
-                                    } else if (index instanceof JSNumber jsNumber) {
-                                        String propertyName = JSTypeConversions.toString(context, jsNumber).value();
-                                        if (!(propertyAccessChain.length() == 0)) {
-                                            propertyAccessChain.append('.');
-                                        }
-                                        propertyAccessChain.append(propertyName);
-                                    } else if (index instanceof JSSymbol jsSymbol) {
-                                        propertyAccessChain.append("[Symbol.").append(jsSymbol.getDescription()).append("]");
-                                    }
-                                }
-                                valueStack.push(result);
-                            }
-                        } else {
-                            resetPropertyAccessTracking();
-                            valueStack.push(JSUndefined.INSTANCE);
-                        }
-                        pc += op.getSize();
-                    }
-                    case PUT_ARRAY_EL -> {
-                        // Stack layout: [value, object, property] (property on top)
-                        JSValue putElIndex = valueStack.pop();   // Pop property
-                        JSValue putElObj = valueStack.pop();     // Pop object
-                        JSValue putElValue = valueStack.pop();   // Pop value
-                        if (putElObj instanceof JSObject jsObj) {
-                            PropertyKey key = PropertyKey.fromValue(context, putElIndex);
-                            jsObj.set(key, putElValue, context);
-                            // Check if setter threw an exception
-                            if (context.hasPendingException()) {
-                                pendingException = context.getPendingException();
-                                context.clearPendingException();
-                            }
-                        }
-                        // Assignment expressions return the assigned value
-                        valueStack.push(putElValue);
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Control Flow ====================
-                    case IF_FALSE -> {
-                        JSValue condition = valueStack.pop();
-                        boolean isFalsy = JSTypeConversions.toBoolean(condition) == JSBoolean.FALSE;
-                        if (isFalsy) {
-                            int offset = bytecode.readI32(pc + 1);
-                            pc += op.getSize() + offset;
-                        } else {
-                            pc += op.getSize();
-                        }
-                    }
-                    case IF_TRUE -> {
-                        JSValue trueCondition = valueStack.pop();
-                        boolean isTruthy = JSTypeConversions.toBoolean(trueCondition) == JSBoolean.TRUE;
-                        if (isTruthy) {
-                            int offset = bytecode.readI32(pc + 1);
-                            pc += op.getSize() + offset;
-                        } else {
-                            pc += op.getSize();
-                        }
-                    }
-                    case GOTO -> {
-                        int gotoOffset = bytecode.readI32(pc + 1);
-                        pc += op.getSize() + gotoOffset;
-                    }
-                    case RETURN -> {
-                        JSValue returnValue = valueStack.pop();
-                        // Restore stack and strict mode before returning
-                        valueStack.setStackTop(savedStackTop);
-                        currentFrame = previousFrame;
-                        if (savedStrictMode) {
-                            context.enterStrictMode();
-                        } else {
-                            context.exitStrictMode();
-                        }
-                        return returnValue;
-                    }
-                    case RETURN_UNDEF -> {
-                        // Restore stack and strict mode before returning
-                        valueStack.setStackTop(savedStackTop);
-                        currentFrame = previousFrame;
-                        if (savedStrictMode) {
-                            context.enterStrictMode();
-                        } else {
-                            context.exitStrictMode();
-                        }
-                        return JSUndefined.INSTANCE;
-                    }
-                    case RETURN_ASYNC -> {
-                        // Return from async function - pops value from stack
-                        // The wrapping in a promise is handled by JSBytecodeFunction.call()
-                        JSValue returnValue = valueStack.pop();
-                        // Restore stack and strict mode before returning
-                        valueStack.setStackTop(savedStackTop);
-                        currentFrame = previousFrame;
-                        if (savedStrictMode) {
-                            context.enterStrictMode();
-                        } else {
-                            context.exitStrictMode();
-                        }
-                        return returnValue;
-                    }
-
-                    // ==================== Function Calls ====================
-                    case CALL -> {
-                        int argCount = bytecode.readU16(pc + 1);
-                        handleCall(argCount);
-                        debugDumpStack("AFTER_CALL", pc, 8);
-                        pc += op.getSize();
-                    }
-                    case CALL_CONSTRUCTOR -> {
-                        int ctorArgCount = bytecode.readU16(pc + 1);
-                        handleCallConstructor(ctorArgCount);
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Object/Array Creation ====================
-                    case OBJECT, OBJECT_NEW -> {
-                        valueStack.push(context.createJSObject());
-                        pc += op.getSize();
-                    }
-                    case ARRAY_NEW -> {
-                        JSArray array = context.createJSArray();
-                        valueStack.push(array);
-                        pc += op.getSize();
-                    }
-                    case ARRAY_FROM -> {
-                        // Create array from N elements on stack
-                        // Stack: elem0 elem1 ... elemN-1 -> array
-                        int count = bytecode.readU16(pc + 1);
-                        JSArray array = context.createJSArray();
-
-                        // Pop elements in reverse order and add to array
-                        JSValue[] elements = new JSValue[count];
-                        for (int i = count - 1; i >= 0; i--) {
-                            elements[i] = valueStack.pop();
-                        }
-                        for (JSValue element : elements) {
-                            array.push(element);
-                        }
-
-                        valueStack.push(array);
-                        pc += op.getSize();
-                    }
-                    case APPLY -> {
-                        // Apply function with arguments from array
-                        // Stack: thisArg function argsArray -> result
-                        // Parameter: isConstructorCall (0=regular, 1=constructor)
-                        int isConstructorCall = bytecode.readU16(pc + 1);
-
-                        JSValue argsArrayValue = valueStack.pop();
-                        JSValue functionValue = valueStack.pop();
-                        JSValue thisArgValue = valueStack.pop();
-
-                        if (!(functionValue instanceof JSFunction applyFunction)) {
-                            throw new JSVirtualMachineException("APPLY: not a function");
-                        }
-
-                        if (!(argsArrayValue instanceof JSArray argsArray)) {
-                            throw new JSVirtualMachineException("APPLY: arguments must be an array");
-                        }
-
-                        // Convert array to arguments
-                        int argCount = (int) argsArray.getLength();
-                        JSValue[] applyArgs = new JSValue[argCount];
-                        for (int i = 0; i < argCount; i++) {
-                            applyArgs[i] = argsArray.get(i);
-                        }
-
-                        // Call the function (constructor call if isConstructorCall == 1)
-                        JSValue result;
-                        if (isConstructorCall != 0) {
-                            // TODO: Implement constructor call via APPLY (new with spread)
-                            // For now, use handleCallConstructor logic
-                            throw new JSVirtualMachineException("APPLY with constructor call not yet implemented");
-                        } else {
-                            result = applyFunction.call(context, thisArgValue, applyArgs);
-                        }
-                        valueStack.push(result);
-                        pc += op.getSize();
-                    }
-                    case PUSH_ARRAY -> {
-                        JSValue element = valueStack.pop();
-                        JSValue array = valueStack.peek(0);
-                        if (array instanceof JSArray jsArray) {
-                            jsArray.push(element);
-                        }
-                        pc += op.getSize();
-                    }
-                    case APPEND -> {
-                        // Append enumerated object elements to array
-                        // Stack: array pos enumobj -> array pos
-                        // Based on QuickJS OP_append (quickjs.c js_append_enumerate)
-                        JSValue enumobj = valueStack.pop();
-                        JSValue posValue = valueStack.pop();
-                        JSValue arrayValue = valueStack.pop();
-
-                        if (!(arrayValue instanceof JSArray array)) {
-                            throw new JSVirtualMachineException("APPEND: first argument must be an array");
-                        }
-
-                        if (!(posValue instanceof JSNumber posNum)) {
-                            throw new JSVirtualMachineException("APPEND: second argument must be a number");
-                        }
-
-                        int pos = (int) posNum.value();
-
-                        // Get iterator from enumobj
-                        try {
-                            JSValue iterator = JSIteratorHelper.getIterator(context, enumobj);
-
-                            if (iterator == null) {
-                                // Not iterable, throw TypeError
-                                context.throwError("TypeError", "Value is not iterable");
-                                throw new JSVirtualMachineException("APPEND: value is not iterable");
-                            }
-
-                            // Iterate and append all elements
-                            while (true) {
-                                JSObject resultObj = JSIteratorHelper.iteratorNext(iterator, context);
-                                if (resultObj == null) {
-                                    break;
-                                }
-
-                                // Check if done
-                                JSValue doneValue = resultObj.get("done");
-                                if (JSTypeConversions.toBoolean(doneValue) == JSBoolean.TRUE) {
-                                    break;
-                                }
-
-                                // Get value and append to array at position
-                                JSValue value = resultObj.get("value");
-                                // Set array element (this will update length automatically)
-                                array.set(pos++, value, context);
-                            }
-
-                            // Push array and updated position back onto stack
-                            valueStack.push(array);
-                            valueStack.push(new JSNumber(pos));
-
-                        } catch (Exception e) {
-                            throw new JSVirtualMachineException("APPEND: error iterating: " + e.getMessage(), e);
-                        }
-
-                        pc += op.getSize();
-                    }
-                    case DEFINE_ARRAY_EL -> {
-                        // Define array element
-                        // Stack: array idx val -> array idx
-                        // Based on QuickJS OP_define_array_el
-                        JSValue value = valueStack.pop();
-                        JSValue idxValue = valueStack.peek(0);  // Keep idx on stack
-                        JSValue arrayValue = valueStack.peek(1); // Keep array on stack
-
-                        if (!(arrayValue instanceof JSArray array)) {
-                            throw new JSVirtualMachineException("DEFINE_ARRAY_EL: first argument must be an array");
-                        }
-
-                        if (!(idxValue instanceof JSNumber idxNum)) {
-                            throw new JSVirtualMachineException("DEFINE_ARRAY_EL: second argument must be a number");
-                        }
-
-                        int idx = (int) idxNum.value();
-
-                        // Set array element (this will update length automatically)
-                        array.set(idx, value, context);
-
-                        pc += op.getSize();
-                    }
-                    case DEFINE_PROP -> {
-                        JSValue propValue = valueStack.pop();
-                        JSValue propKey = valueStack.pop();
-                        JSValue propObj = valueStack.peek(0);
-                        if (propObj instanceof JSObject jsObj) {
-                            PropertyKey key = PropertyKey.fromValue(context, propKey);
-                            jsObj.set(key, propValue);
-                        }
-                        pc += op.getSize();
-                    }
-                    case DEFINE_CLASS -> {
-                        // Stack: superClass constructor
-                        // Reads: atom (class name)
-                        // Result: proto constructor (pushes prototype object)
-                        int classNameAtom = bytecode.readU32(pc + 1);
-                        String className = bytecode.getAtoms()[classNameAtom];
-                        JSValue constructor = valueStack.pop();
-                        JSValue superClass = valueStack.pop();
-
-                        if (!(constructor instanceof JSFunction constructorFunc)) {
-                            throw new JSVirtualMachineException("DEFINE_CLASS: constructor must be a function");
-                        }
-
-                        // Create the class prototype object
-                        JSObject prototype = context.createJSObject();
-
-                        // Set up prototype chain
-                        if (superClass != JSUndefined.INSTANCE && superClass != JSNull.INSTANCE) {
-                            if (superClass instanceof JSFunction superFunc) {
-                                context.transferPrototype(prototype, superFunc);
-                                context.transferPrototype(constructorFunc, superFunc);
-                            }
-                        }
-                        // Set constructor.prototype = prototype
-                        if (constructorFunc instanceof JSObject) {
-                            constructorFunc.set(PropertyKey.fromString("prototype"), prototype);
-                        }
-
-                        // Set prototype.constructor = constructor
-                        prototype.set(PropertyKey.fromString("constructor"), constructor);
-
-                        // Push prototype and constructor onto stack
-                        valueStack.push(prototype);
-                        valueStack.push(constructor);
-                        debugDumpStack("AFTER_DEFINE_CLASS", pc, 8);
-                        pc += op.getSize();
-                    }
-                    case DEFINE_METHOD -> {
-                        // Stack: obj method
-                        // Reads: atom (method name)
-                        // Result: obj (pops both, adds method to obj, pushes obj back)
-                        int methodNameAtom = bytecode.readU32(pc + 1);
-                        String methodName = bytecode.getAtoms()[methodNameAtom];
-                        JSValue method = valueStack.pop();  // Pop method
-                        JSValue obj = valueStack.pop();     // Pop obj
-
-                        if (obj instanceof JSObject jsObj) {
-                            jsObj.set(PropertyKey.fromString(methodName), method);
-                        }
-
-                        valueStack.push(obj);  // Push obj back
-                        pc += op.getSize();
-                    }
-                    case DEFINE_FIELD -> {
-                        // Stack: obj value
-                        // Reads: atom (field name)
-                        // Result: obj (pops both, adds field to obj, pushes obj back)
-                        int fieldNameAtom = bytecode.readU32(pc + 1);
-                        String fieldName = bytecode.getAtoms()[fieldNameAtom];
-                        JSValue value = valueStack.pop();   // Pop value
-                        JSValue obj = valueStack.pop();     // Pop obj
-
-                        if (obj instanceof JSObject jsObj) {
-                            jsObj.set(PropertyKey.fromString(fieldName), value);
-                        }
-
-                        valueStack.push(obj);  // Push obj back
-                        pc += op.getSize();
-                    }
-                    case DEFINE_PRIVATE_FIELD -> {
-                        // Stack: obj privateSymbol value
-                        // Result: obj (pops privateSymbol and value, adds private field to obj, pushes obj back)
-                        JSValue value = valueStack.pop();           // Pop value
-                        JSValue privateSymbol = valueStack.pop();   // Pop private symbol
-                        JSValue obj = valueStack.pop();             // Pop obj
-
-                        if (obj instanceof JSObject jsObj && privateSymbol instanceof JSSymbol symbol) {
-                            // Set the private field using the symbol as the key
-                            jsObj.set(PropertyKey.fromSymbol(symbol), value);
-                        }
-
-                        valueStack.push(obj);  // Push obj back
-                        pc += op.getSize();
-                    }
-                    case GET_PRIVATE_FIELD -> {
-                        // Stack: obj privateSymbol
-                        // Result: value (pops both, gets value from obj using privateSymbol)
-                        JSValue privateSymbol = valueStack.pop();  // Pop private symbol
-                        JSValue obj = valueStack.pop();            // Pop obj
-
-                        JSValue value = JSUndefined.INSTANCE;
-                        if (obj instanceof JSObject jsObj && privateSymbol instanceof JSSymbol symbol) {
-                            value = jsObj.get(PropertyKey.fromSymbol(symbol));
-                        }
-
-                        valueStack.push(value);
-                        pc += op.getSize();
-                    }
-                    case PUT_PRIVATE_FIELD -> {
-                        // Stack: obj value privateSymbol
-                        // Result: value (pops obj and privateSymbol, leaves value as assignment result)
-                        JSValue privateSymbol = valueStack.pop();  // Pop private symbol
-                        JSValue value = valueStack.pop();          // Pop value
-                        JSValue obj = valueStack.pop();            // Pop obj
-
-                        if (obj instanceof JSObject jsObj && privateSymbol instanceof JSSymbol symbol) {
-                            jsObj.set(PropertyKey.fromSymbol(symbol), value);
-                        }
-
-                        // Push value back to stack (assignment expressions return the assigned value)
-                        valueStack.push(value);
-
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Exception Handling ====================
-                    case THROW -> {
-                        JSValue exception = valueStack.pop();
-                        pendingException = exception;
-                        context.setPendingException(exception);
-                        // Don't throw immediately - let the exception handling loop unwind the stack
-                        // This matches QuickJS behavior: goto exception;
-                        // Don't advance PC - let the exception handler deal with it
-                    }
-                    case CATCH -> {
-                        // QuickJS: pushes catch offset marker onto stack
-                        // This marker is used during exception unwinding to find the catch handler
-                        int catchOffset = bytecode.readI32(pc + 1);
-                        int catchHandlerPC = pc + op.getSize() + catchOffset;
-                        valueStack.pushStackValue(new JSCatchOffset(catchHandlerPC));
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Type Operations ====================
-                    case TYPEOF -> {
-                        handleTypeof();
-                        pc += op.getSize();
-                    }
-                    case DELETE -> {
-                        handleDelete();
-                        pc += op.getSize();
-                    }
-                    case IS_UNDEFINED_OR_NULL -> {
-                        handleIsUndefinedOrNull();
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Async Operations ====================
-                    case AWAIT -> {
-                        handleAwait();
-                        pc += op.getSize();
-                    }
-                    case FOR_AWAIT_OF_START -> {
-                        handleForAwaitOfStart();
-                        pc += op.getSize();
-                    }
-                    case FOR_AWAIT_OF_NEXT -> {
-                        handleForAwaitOfNext();
-                        pc += op.getSize();
-                    }
-                    case FOR_OF_START -> {
-                        handleForOfStart();
-                        pc += op.getSize();
-                    }
-                    case FOR_OF_NEXT -> {
-                        int depth = bytecode.readU8(pc + 1);  // Read the depth parameter
-                        handleForOfNext(depth);
-                        pc += op.getSize();
-                    }
-                    case FOR_IN_START -> {
-                        handleForInStart();
-                        pc += op.getSize();
-                    }
-                    case FOR_IN_NEXT -> {
-                        handleForInNext();
-                        pc += op.getSize();
-                    }
-                    case FOR_IN_END -> {
-                        handleForInEnd();
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Generator Operations ====================
-                    case INITIAL_YIELD -> {
-                        handleInitialYield();
-                        pc += op.getSize();
-                        // Initial yield doesn't suspend - generator creation continues
-                    }
-                    case YIELD -> {
-                        handleYield();
-                        pc += op.getSize();
-                        // Check if we should suspend (generator yielded)
-                        if (yieldResult != null) {
-                            // Return the yielded value - execution will resume here on next()
-                            JSValue returnValue = valueStack.pop();
-                            valueStack.setStackTop(savedStackTop);
-                            currentFrame = previousFrame;
-                            if (savedStrictMode) {
-                                context.enterStrictMode();
-                            } else {
-                                context.exitStrictMode();
-                            }
-                            return returnValue;
-                        }
-                    }
-                    case YIELD_STAR -> {
-                        handleYieldStar();
-                        pc += op.getSize();
-                        // Check if we should suspend
-                        if (yieldResult != null) {
-                            JSValue returnValue = valueStack.pop();
-                            valueStack.setStackTop(savedStackTop);
-                            currentFrame = previousFrame;
-                            if (savedStrictMode) {
-                                context.enterStrictMode();
-                            } else {
-                                context.exitStrictMode();
-                            }
-                            return returnValue;
-                        }
-                    }
-                    case ASYNC_YIELD_STAR -> {
-                        handleAsyncYieldStar();
-                        pc += op.getSize();
-                    }
-
-                    // ==================== Other Operations ====================
-                    default -> throw new JSVirtualMachineException("Unimplemented opcode: " + op + " at PC " + pc);
+                    throw new JSVirtualMachineException(e.getMessage(), errorValue);
+                } catch (StackOverflowError stackOverflow) {
+                    // Convert JVM StackOverflowError to JS RangeError
+                    frame.closeVarRefsOnExit();
+                    restoreExecuteCallerState(restoreStackTop, previousFrame, savedStrictMode);
+                    JSValue rangeError = context.throwRangeError("Maximum call stack size exceeded");
+                    context.clearPendingException();
+                    throw new JSVirtualMachineException("Maximum call stack size exceeded", rangeError);
+                } catch (JSErrorException e) {
+                    // A spec-defined error raised outside an opcode handler (for example while
+                    // building the frame). Keep its type instead of flattening it to "VM error".
+                    frame.closeVarRefsOnExit();
+                    restoreExecuteCallerState(restoreStackTop, previousFrame, savedStrictMode);
+                    JSValue errorValue = context.throwError(e);
+                    context.clearPendingException();
+                    throw new JSVirtualMachineException(e.getDetailedMessage(), errorValue);
+                } catch (RuntimeException e) {
+                    // Anything reaching here is an engine defect, not a guest-script error. The
+                    // previous "VM error: " + e.getMessage() flattened every NullPointerException,
+                    // ArrayIndexOutOfBoundsException and ClassCastException into one opaque
+                    // message that was frequently just "VM error: null". Say where it happened and
+                    // keep the cause. It is raised as a termination, not as a JSVirtualMachineException:
+                    // the caller frame's opcode handler turned that into a pending exception, so the
+                    // script could catch an engine bug and the Java cause was dropped.
+                    frame.closeVarRefsOnExit();
+                    restoreExecuteCallerState(restoreStackTop, previousFrame, savedStrictMode);
+                    throw new JSTerminationException(describeInternalFailure(function, frame, e), e);
                 }
             }
-        } catch (JSVirtualMachineException e) {
-            // Restore stack and strict mode on exception
-            valueStack.setStackTop(savedStackTop);
-            currentFrame = previousFrame;
-            resetPropertyAccessTracking();
-            if (savedStrictMode) {
-                context.enterStrictMode();
-            } else {
-                context.exitStrictMode();
+        } finally {
+            // Restore the caller's exception state, but never overwrite one this activation raised.
+            if (callerPendingException != null && pendingException == null) {
+                pendingException = callerPendingException;
             }
-            throw e;
-        } catch (Exception e) {
-            // Restore stack and strict mode on exception
-            valueStack.setStackTop(savedStackTop);
-            currentFrame = previousFrame;
-            resetPropertyAccessTracking();
-            if (savedStrictMode) {
-                context.enterStrictMode();
-            } else {
-                context.exitStrictMode();
+            if (callerContextException != null && !context.hasPendingException()) {
+                context.setPendingException(callerContextException);
             }
-            throw new JSVirtualMachineException("VM error: " + e.getMessage(), e);
+            if (entersRealm) {
+                runtime.setCurrentExecutingContext(previousExecutingContext);
+            }
+        }
+        return executeForeignTailCalls();
+    }
+
+    public JSValue execute(JSBytecodeFunction function, JSValue thisArg, JSValue[] args, JSValue newTarget) {
+        return execute(function, thisArg, args, args.length, newTarget);
+    }
+
+    public JSValue executeAsyncFunction(JSGeneratorState state) {
+        yieldResult = null;
+        awaitSuspensionPromise = null;
+        JSGeneratorState previousActiveGeneratorState = activeGeneratorState;
+        boolean previousAwaitSuspensionEnabled = awaitSuspensionEnabled;
+        activeGeneratorState = state;
+        awaitSuspensionEnabled = true;
+        try {
+            return execute(state.getFunction(), state.getThisArg(), state.getArgs());
+        } finally {
+            activeGeneratorState = previousActiveGeneratorState;
+            awaitSuspensionEnabled = previousAwaitSuspensionEnabled;
         }
     }
 
-    // ==================== Arithmetic Operation Handlers ====================
+    /** Run each segment on its callee's VM. Even a chain that changes realms on every call has constant stack depth. */
+    private JSValue executeForeignTailCalls() {
+        VirtualMachine vm = this;
+        JSValue result;
+        do {
+            TailCallRequest request = vm.tailCallPending;
+            vm.tailCallPending = null;
+            JSBytecodeFunction function = request.function();
+            vm = function.getHomeContext().getVirtualMachine();
+            Object previous = vm.foreignTailCaller;
+            vm.foreignTailCaller = vm.tailCallBoundary();
+            try {
+                result = vm.execute(function, request.receiver(), request.args(), request.argCount(),
+                        function.getCallNewTarget());
+            } finally {
+                vm.foreignTailCaller = previous;
+            }
+        } while (vm.tailCallPending != null);
+        return result;
+    }
 
     /**
-     * Execute a generator function with state management.
-     * Resumes from saved state if generator was previously yielded.
+     * Execute a generator function with state management. Resumes from the saved state when the generator has yielded.
      */
-    public JSValue executeGenerator(GeneratorState state, JSContext context) {
+    public JSValue executeGenerator(JSGeneratorState state) {
         JSBytecodeFunction function = state.getFunction();
         JSValue thisArg = state.getThisArg();
         JSValue[] args = state.getArgs();
+        List<JSGeneratorState.ResumeRecord> previousGeneratorResumeRecords = generatorResumeRecords;
+        int previousGeneratorResumeIndex = generatorResumeIndex;
+        YieldResult previousYieldResult = yieldResult;
 
         // Clear any previous yield result
         yieldResult = null;
+        state.setAwaitSuspended(false);
 
-        // Set yield skip count - we'll skip this many yields to resume from the right place
-        // This is a workaround since we're not saving/restoring PC
-        yieldSkipCount = state.getYieldCount();
+        // A generator that has started resumes from its suspended frame, which execute() restores; one that has not
+        // starts from the top with the resume records it was given.
+        boolean useSuspendedExecutionState = state.hasSuspendedExecutionState() && state.hasPendingResumeRecord();
+        generatorResumeRecords = useSuspendedExecutionState ? List.of() : state.getResumeRecords();
+        generatorResumeIndex = 0;
 
-        // Execute (or resume) the generator
-        JSValue result = execute(function, thisArg, args);
+        JSGeneratorState previousActiveGeneratorState = activeGeneratorState;
+        activeGeneratorState = state;
+        boolean previousAwaitSuspensionEnabled = awaitSuspensionEnabled;
+        JSValue previousGeneratorReturnValue = generatorReturnValue;
+        // A return completion this generator was carrying when it suspended inside a finally block.
+        generatorReturnValue = state.getReturnCompletionValue();
+        if (function.isAsync()) {
+            awaitSuspensionEnabled = true;
+        }
+        JSValue result;
+        YieldResult currentYieldResult;
+        try {
+            // Execute (or resume) the generator
+            result = execute(function, thisArg, args);
+            currentYieldResult = yieldResult;
+            // Kept across the suspension: a yield or await inside a finally block that a return
+            // completion entered resumes still carrying that completion.
+            state.setReturnCompletionValue(generatorReturnValue);
+        } finally {
+            awaitSuspensionEnabled = previousAwaitSuspensionEnabled;
+            activeGeneratorState = previousActiveGeneratorState;
+            generatorReturnValue = previousGeneratorReturnValue;
+            generatorResumeRecords = previousGeneratorResumeRecords;
+            generatorResumeIndex = previousGeneratorResumeIndex;
+            yieldResult = previousYieldResult;
+        }
 
         // Check if generator yielded
-        if (yieldResult != null) {
-            // Generator yielded - increment count and update state
-            state.incrementYieldCount();
-            state.setState(GeneratorState.State.SUSPENDED_YIELD);
-            return yieldResult.value();
+        if (currentYieldResult != null) {
+            state.setState(JSGeneratorState.State.SUSPENDED_YIELD);
+            if (currentYieldResult == GeneratorOpcodes.PLAIN_YIELD) {
+                state.setLastYieldValue(result);
+            } else {
+                state.setLastYieldResult(currentYieldResult);
+            }
+            return result;
+        } else if (awaitSuspensionPromise != null) {
+            state.setAwaitSuspended(true);
+            state.setState(JSGeneratorState.State.SUSPENDED_YIELD);
+            // An await resumes with its value alone, whatever the last yield was.
+            state.setLastYieldResult(null);
+            return JSUndefined.INSTANCE;
         } else {
             // Generator completed (returned)
+            state.setLastYieldResult(null);
             state.setCompleted(true);
             return result;
         }
     }
 
-    private void handleAdd() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-
-        // String concatenation or numeric addition
-        if (left instanceof JSString || right instanceof JSString) {
-            String leftStr = JSTypeConversions.toString(context, left).value();
-            String rightStr = JSTypeConversions.toString(context, right).value();
-            valueStack.push(new JSString(leftStr + rightStr));
-        } else {
-            double leftNum = JSTypeConversions.toNumber(context, left).value();
-            double rightNum = JSTypeConversions.toNumber(context, right).value();
-            valueStack.push(new JSNumber(leftNum + rightNum));
-        }
-    }
-
-    private void handleAnd() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        int result = JSTypeConversions.toInt32(context, left) & JSTypeConversions.toInt32(context, right);
-        valueStack.push(new JSNumber(result));
-    }
-
-    private void handleAsyncYieldStar() {
-        // TODO: Implement async yield* for async generators
-        throw new JSVirtualMachineException("Async yield* expression not yet implemented");
-    }
-
-    private void handleAwait() {
-        JSValue value = valueStack.pop();
-
-        // If the value is already a promise, use it directly
-        // Otherwise, wrap it in a resolved promise
-        JSPromise promise;
-        if (value instanceof JSPromise) {
-            promise = (JSPromise) value;
-        } else {
-            // Create a new promise and immediately fulfill it
-            promise = new JSPromise();
-            promise.fulfill(value);
-        }
-
-        // For proper async/await support, we need to wait for the promise to settle
-        // and push the resolved value (not the promise itself)
-
-        // If the promise is pending, we need to process microtasks until it settles
-        if (promise.getState() == JSPromise.PromiseState.PENDING) {
-            // Process microtasks until the promise settles
-            context.processMicrotasks();
-        }
-
-        // Now the promise should be settled, push the resolved value
-        if (promise.getState() == JSPromise.PromiseState.FULFILLED) {
-            valueStack.push(promise.getResult());
-        } else if (promise.getState() == JSPromise.PromiseState.REJECTED) {
-            // Check if there's a promise rejection callback
-            JSPromiseRejectCallback callback = context.getPromiseRejectCallback();
-            if (callback != null) {
-                // Callback handles the rejection, set pending exception so catch clause can handle it
-                JSValue result = promise.getResult();
-                callback.callback(PromiseRejectEvent.PromiseRejectWithNoHandler, promise, result);
-                pendingException = result;
-                context.setPendingException(result);
-            } else {
-                // No callback set, follow current design: throw VM exception
-                throw new JSVirtualMachineException("Unhandled promise rejection: " + promise.getResult());
-            }
-        } else {
-            // Promise is still pending - this shouldn't happen
-            throw new JSVirtualMachineException("Promise did not settle after processing microtasks");
-        }
-    }
-
-    private void handleCall(int argCount) {
-        // Stack layout (bottom to top): method, receiver, arg1, arg2, ...
-        // Pop arguments from stack
-        JSValue[] args = new JSValue[argCount];
-        for (int i = argCount - 1; i >= 0; i--) {
-            args[i] = valueStack.pop();
-        }
-
-        // Pop receiver (thisArg)
-        JSValue receiver = valueStack.pop();
-
-        // Pop callee (method)
-        JSValue callee = valueStack.pop();
-
-        // Diagnostic: record stack snapshot before performing call logic
-        if (DEBUG) {
-            try {
-                System.out.println("VM DIAG: handleCall ENTRY argCount=" + argCount + " stackTop=" + valueStack.getStackTop());
-                int top = valueStack.getStackTop();
-                for (int i = 0; i < Math.min(6, top + 1); i++) {
-                    try {
-                        JSValue v = valueStack.peek(i);
-                        String cls = v == null ? "null" : v.getClass().getSimpleName();
-                        System.out.println("  [+" + i + "] " + cls + " -> " + String.valueOf(v));
-                    } catch (Throwable t) {
-                        System.out.println("  [+" + i + "] <no-value>");
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-
-        // Handle proxy apply trap (QuickJS: js_proxy_call)
-        if (callee instanceof JSProxy proxy) {
-            JSValue result = proxyApply(proxy, receiver, args);
-            valueStack.push(result);
-            resetPropertyAccessTracking();
-            return;
-        }
-
-        // Special handling for Symbol constructor (must be called without new)
-        if (callee instanceof JSObject calleeObj) {
-            if (calleeObj.getConstructorType() == JSConstructorType.SYMBOL_OBJECT) {
-                // Call Symbol() function
-                JSValue result = SymbolConstructor.call(context, receiver, args);
-                valueStack.push(result);
-                return;
-            }
-
-            // Special handling for BigInt constructor (must be called without new)
-            if (calleeObj.getConstructorType() == JSConstructorType.BIG_INT_OBJECT) {
-                // Call BigInt() function
-                JSValue result = BigIntConstructor.call(context, receiver, args);
-                valueStack.push(result);
-                return;
-            }
-        }
-
-        if (callee instanceof JSFunction function) {
-            if (function instanceof JSNativeFunction nativeFunc) {
-                // Check if this function requires 'new'
-                if (nativeFunc.requiresNew()) {
-                    String constructorName = nativeFunc.getName() != null ? nativeFunc.getName() : "constructor";
-                    resetPropertyAccessTracking();
-                    String errorMessage = switch (constructorName) {
-                        case JSPromise.NAME -> "Promise constructor cannot be invoked without 'new'";
-                        default -> "Constructor " + constructorName + " requires 'new'";
-                    };
-                    throw new JSVirtualMachineException(context.throwTypeError(errorMessage));
-                }
-                // Call native function with receiver as thisArg
-                JSValue result = nativeFunc.call(context, receiver, args);
-                // Check for pending exception after native function call
-                if (context.hasPendingException()) {
-                    // Set pending exception in VM and push placeholder
-                    // The main loop will handle the exception on next iteration
-                    pendingException = context.getPendingException();
-                    valueStack.push(JSUndefined.INSTANCE);
-                } else {
-                    valueStack.push(result);
-                }
-            } else if (function instanceof JSBytecodeFunction bytecodeFunc) {
-                // Call through the function's call method to handle async wrapping
-                JSValue result = bytecodeFunc.call(context, receiver, args);
-                valueStack.push(result);
-            } else if (function instanceof JSBoundFunction boundFunc) {
-                // Call bound function - the receiver is ignored for bound functions
-                JSValue result = boundFunc.call(context, receiver, args);
-                // Check for pending exception after bound function call
-                if (context.hasPendingException()) {
-                    pendingException = context.getPendingException();
-                    valueStack.push(JSUndefined.INSTANCE);
-                } else {
-                    valueStack.push(result);
-                }
-            } else {
-                valueStack.push(JSUndefined.INSTANCE);
-            }
-            // Clear property access tracking after successful call
-            resetPropertyAccessTracking();
-        } else {
-            // Not a function - throw TypeError
-            // Generate a descriptive error message similar to V8/QuickJS
-            // Enhanced diagnostics for non-function call
-            try {
-                System.out.println("VM DIAG: CALL attempted on non-function - class=" + (callee == null ? "null" : callee.getClass().getSimpleName()) + " value=" + String.valueOf(callee) + " propChain=" + propertyAccessChain + " framePC=" + (currentFrame == null ? "null" : currentFrame.getProgramCounter()));
-                // If current frame is bytecode function, dump surrounding bytecode
-                if (currentFrame != null && currentFrame.getFunction() instanceof JSBytecodeFunction bfunc) {
-                    try {
-                        Bytecode bc = bfunc.getBytecode();
-                        int fpc = currentFrame.getProgramCounter();
-                        System.out.println("VM DIAG: Bytecode context around PC=" + fpc);
-                        int start = Math.max(0, fpc - 32);
-                        int end = Math.min(bc.getLength(), fpc + 32);
-                        int dpc = start;
-                        while (dpc < end) {
-                            int code = bc.readOpcode(dpc);
-                            Opcode dop = Opcode.fromInt(code);
-                            String extra = "";
-                            int size = dop.getSize();
-                            if (size == 5) {
-                                int u32 = bc.readU32(dpc + 1);
-                                String atomName = "";
-                                try {
-                                    String[] atoms = bc.getAtoms();
-                                    if (atoms != null && u32 >= 0 && u32 < atoms.length) {
-                                        atomName = "('" + atoms[u32] + "')";
-                                    }
-                                } catch (Throwable ignored) {
-                                }
-                                extra = " " + u32 + atomName;
-                            } else if (size == 3) {
-                                int u16 = bc.readU16(dpc + 1);
-                                extra = " " + u16;
-                            } else if (size == 2) {
-                                int u8 = bc.readU8(dpc + 1);
-                                extra = " " + u8;
-                            }
-                            System.out.println(String.format(" %04d: %s%s", dpc, dop.name(), extra));
-                            dpc += size;
-                        }
-                    } catch (Throwable t) {
-                        // ignore diagnostic failure
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-            String message;
-            if (!(propertyAccessChain.length() == 0)) {
-                // Use the tracked property access for better error messages
-                message = propertyAccessChain + " is not a function";
-            } else if (callee instanceof JSUndefined) {
-                message = "undefined is not a function";
-            } else if (callee instanceof JSNull) {
-                message = "null is not a function";
-            } else if (callee instanceof JSNumber) {
-                message = callee.toJavaObject() + " is not a function";
-            } else if (callee instanceof JSString str) {
-                message = "'" + str.value() + "' is not a function";
-            } else {
-                message = JSTypeChecking.typeof(callee) + " is not a function";
-            }
-            resetPropertyAccessTracking();
-            throw new JSVirtualMachineException(context.throwTypeError(message));
-        }
-    }
-
-    private void handleCallConstructor(int argCount) {
-        // Pop arguments
-        JSValue[] args = new JSValue[argCount];
-        for (int i = argCount - 1; i >= 0; i--) {
-            args[i] = valueStack.pop();
-        }
-        // Pop constructor
-        JSValue constructor = valueStack.pop();
-        // Handle proxy construct trap (QuickJS: js_proxy_call_constructor)
-        if (constructor instanceof JSProxy jsProxy) {
-            // Following QuickJS JS_CallConstructorInternal:
-            // Check if target is a constructor BEFORE checking for construct trap
-            JSValue target = jsProxy.getTarget();
-            if (target instanceof JSFunction) {
-                valueStack.push(proxyConstruct(jsProxy, args));
-            } else {
-                context.throwTypeError("proxy is not a constructor");
-                valueStack.push(JSUndefined.INSTANCE);
-            }
-        } else if (constructor instanceof JSClass jsClass) {
-            // Check for ES6 class constructor
-            // Use the class's construct() method
-            JSObject instance = jsClass.construct(context, args);
-            valueStack.push(instance);
-        } else if (constructor instanceof JSFunction jsFunction) {
-            // Check if the function is constructable
-            if (!JSTypeChecking.isConstructor(jsFunction)) {
-                context.throwTypeError(jsFunction.getName() + " is not a constructor");
-                valueStack.push(JSUndefined.INSTANCE);
-                return;
-            }
-            JSConstructorType constructorType = jsFunction.getConstructorType();
-            if (constructorType == null) {
-                JSObject thisObject = new JSObject();
-                context.transferPrototype(thisObject, jsFunction);
-                // Call constructor with new object as this
-                JSValue result;
-                if (constructor instanceof JSNativeFunction nativeFunc) {
-                    result = nativeFunc.call(context, thisObject, args);
-                    // Check for pending exception after native constructor call
-                    if (context.hasPendingException()) {
-                        // Throw immediately to propagate the exception
-                        JSValue exception = context.getPendingException();
-                        // Get error message safely
-                        String errorMsg = "Unhandled exception in constructor";
-                        if (exception instanceof JSObject errorObj) {
-                            JSValue msgValue = errorObj.get("message");
-                            if (msgValue instanceof JSString msgStr) {
-                                errorMsg = msgStr.value();
-                            }
-                        }
-                        throw new JSVirtualMachineException(errorMsg);
-                    }
-                } else if (constructor instanceof JSBytecodeFunction bytecodeFunc) {
-                    result = execute(bytecodeFunc, thisObject, args);
-                } else {
-                    result = JSUndefined.INSTANCE;
-                }
-                // Following QuickJS JS_CallConstructorInternal:
-                // If constructor returns an object, use that; otherwise use newObj
-                if (result instanceof JSObject) {
-                    valueStack.push(result);
-                } else {
-                    valueStack.push(thisObject);
-                }
-            } else {
-                JSObject result = null;
-                switch (jsFunction.getConstructorType()) {
-                    case AGGREGATE_ERROR,
-                         ARRAY,
-                         ARRAY_BUFFER,
-                         BIG_INT_OBJECT,
-                         BOOLEAN_OBJECT,
-                         DATA_VIEW,
-                         DATE,
-                         ERROR,
-                         EVAL_ERROR,
-                         FINALIZATION_REGISTRY,
-                         MAP,
-                         NUMBER_OBJECT,
-                         PROMISE,
-                         PROXY,
-                         RANGE_ERROR,
-                         REFERENCE_ERROR,
-                         REGEXP,
-                         SET,
-                         SHARED_ARRAY_BUFFER,
-                         STRING_OBJECT,
-                         SUPPRESSED_ERROR,
-                         SYMBOL_OBJECT,
-                         SYNTAX_ERROR,
-                         TYPED_ARRAY_BIGINT64,
-                         TYPED_ARRAY_BIGUINT64,
-                         TYPED_ARRAY_FLOAT16,
-                         TYPED_ARRAY_FLOAT32,
-                         TYPED_ARRAY_FLOAT64,
-                         TYPED_ARRAY_INT16,
-                         TYPED_ARRAY_INT32,
-                         TYPED_ARRAY_INT8,
-                         TYPED_ARRAY_UINT16,
-                         TYPED_ARRAY_UINT32,
-                         TYPED_ARRAY_UINT8,
-                         TYPED_ARRAY_UINT8_CLAMPED,
-                         TYPE_ERROR,
-                         URI_ERROR,
-                         WEAK_MAP,
-                         WEAK_REF,
-                         WEAK_SET -> result = constructorType.create(context, args);
-                }
-                if (result != null) {
-                    if (!result.isError() && !result.isProxy()) {
-                        context.transferPrototype(result, jsFunction);
-                    }
-                    valueStack.push(result);
+    /** Resume a synchronous generator with next(value). Only a plain yield can discard that input. */
+    public JSValue executeGeneratorNext(JSGeneratorState state, JSValue value) {
+        if (state.hasSuspendedExecutionState() && !state.hasPendingResumeRecord()) {
+            if (state.getLastYieldType() == YieldResult.Type.YIELD && state.getSuspendedStackValues().length == 0
+                    && !state.getFunction().isAsync()) {
+                JSValue yielded = interpreter.tryYieldLoop(state.getSuspendedFrame(),
+                        state.getSuspendedProgramCounter());
+                if (yielded != null) {
+                    state.setLastYieldValue(yielded);
+                    return yielded;
                 }
             }
-        } else {
-            // Enhanced diagnostics for invalid constructor
-            try {
-                System.out.println("VM DIAG: CONSTRUCT attempted on non-function - value=" + String.valueOf(constructor) + " class=" + (constructor == null ? "null" : constructor.getClass().getSimpleName()) + " framePC=" + (currentFrame == null ? "null" : currentFrame.getProgramCounter()));
-                if (currentFrame != null && currentFrame.getFunction() instanceof JSBytecodeFunction bfunc) {
-                    try {
-                        Bytecode bc = bfunc.getBytecode();
-                        int fpc = currentFrame.getProgramCounter();
-                        System.out.println("VM DIAG: Bytecode context around PC=" + fpc);
-                        int start = Math.max(0, fpc - 32);
-                        int end = Math.min(bc.getLength(), fpc + 32);
-                        int dpc = start;
-                        while (dpc < end) {
-                            int code = bc.readOpcode(dpc);
-                            Opcode dop = Opcode.fromInt(code);
-                            String extra = "";
-                            int size = dop.getSize();
-                            if (size == 5) {
-                                int u32 = bc.readU32(dpc + 1);
-                                String atomName = "";
-                                try {
-                                    String[] atoms = bc.getAtoms();
-                                    if (atoms != null && u32 >= 0 && u32 < atoms.length) {
-                                        atomName = "('" + atoms[u32] + "')";
-                                    }
-                                } catch (Throwable ignored) {
-                                }
-                                extra = " " + u32 + atomName;
-                            } else if (size == 3) {
-                                int u16 = bc.readU16(dpc + 1);
-                                extra = " " + u16;
-                            } else if (size == 2) {
-                                int u8 = bc.readU8(dpc + 1);
-                                extra = " " + u8;
-                            }
-                            System.out.println(String.format(" %04d: %s%s", dpc, dop.name(), extra));
-                            dpc += size;
-                        }
-                    } catch (Throwable t) {
-                        // ignore diagnostic failure
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-            throw new JSVirtualMachineException("Cannot construct non-function value");
+            state.setPendingResumeRecord(JSGeneratorState.ResumeKind.NEXT, value);
         }
-    }
-
-    private void handleDec() {
-        JSValue operand = valueStack.pop();
-        double result = JSTypeConversions.toNumber(context, operand).value() - 1;
-        valueStack.push(new JSNumber(result));
-    }
-
-    private void handleDelete() {
-        JSValue property = valueStack.pop();
-        JSValue object = valueStack.pop();
-        boolean result = false;
-        if (object instanceof JSObject jsObj) {
-            PropertyKey key = PropertyKey.fromValue(context, property);
-            result = jsObj.delete(key, context);
-        }
-        valueStack.push(JSBoolean.valueOf(result));
-    }
-
-    private void handleDiv() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        double result = JSTypeConversions.toNumber(context, left).value() / JSTypeConversions.toNumber(context, right).value();
-        valueStack.push(new JSNumber(result));
-    }
-
-    private void handleEq() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        boolean result = JSTypeConversions.abstractEquals(context, left, right);
-        valueStack.push(JSBoolean.valueOf(result));
-    }
-
-    private void handleExp() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        double result = Math.pow(JSTypeConversions.toNumber(context, left).value(), JSTypeConversions.toNumber(context, right).value());
-        valueStack.push(new JSNumber(result));
-    }
-
-    private void handleForAwaitOfNext() {
-        // Stack layout before: iter, next, catch_offset (bottom to top)
-        // Stack layout after: iter, next, catch_offset, result (bottom to top)
-
-        // Pop catch offset temporarily
-        JSValue catchOffset = valueStack.pop();
-
-        // Peek next method and iterator (don't pop - they stay for next iteration)
-        JSValue nextMethod = valueStack.peek(0);  // next method
-        JSValue iterator = valueStack.peek(1);    // iterator object
-
-        // Call iterator.next()
-        if (!(nextMethod instanceof JSFunction nextFunc)) {
-            throw new JSVirtualMachineException("Next method must be a function");
-        }
-
-        JSValue result = nextFunc.call(context, iterator, new JSValue[0]);
-
-        // Restore catch_offset and push the result
-        valueStack.push(catchOffset);  // Restore catch_offset
-        valueStack.push(result);        // Push the result (promise that resolves to {value, done})
-    }
-
-    private void handleForAwaitOfStart() {
-        // Pop the iterable from the stack
-        JSValue iterable = valueStack.pop();
-
-        // Auto-box primitives (strings, numbers, etc.) to access their Symbol.asyncIterator or Symbol.iterator
-        JSObject iterableObj;
-        if (iterable instanceof JSObject obj) {
-            iterableObj = obj;
-        } else {
-            // Try to auto-box the primitive
-            iterableObj = toObject(iterable);
-            if (iterableObj == null) {
-                throw new JSVirtualMachineException("Object is not async iterable");
-            }
-        }
-
-        // First, try Symbol.asyncIterator
-        JSValue asyncIteratorMethod = iterableObj.get(PropertyKey.fromSymbol(JSSymbol.ASYNC_ITERATOR));
-        JSValue iteratorMethod = null;
-        boolean isAsync = true;
-
-        if (asyncIteratorMethod instanceof JSFunction) {
-            iteratorMethod = asyncIteratorMethod;
-        } else {
-            // Fall back to Symbol.iterator (sync iterator that will be auto-wrapped)
-            iteratorMethod = iterableObj.get(PropertyKey.fromSymbol(JSSymbol.ITERATOR));
-            isAsync = false;
-
-            if (!(iteratorMethod instanceof JSFunction)) {
-                throw new JSVirtualMachineException("Object is not async iterable");
-            }
-        }
-
-        // Call the iterator method to get an iterator
-        JSValue iterator = ((JSFunction) iteratorMethod).call(context, iterable, new JSValue[0]);
-
-        if (!(iterator instanceof JSObject iteratorObj)) {
-            throw new JSVirtualMachineException("Iterator method must return an object");
-        }
-
-        // Get the next() method from the iterator
-        JSValue nextMethod = iteratorObj.get(PropertyKey.fromString("next"));
-
-        if (!(nextMethod instanceof JSFunction)) {
-            throw new JSVirtualMachineException("Iterator must have a next method");
-        }
-
-        // Push iterator, next method, and catch offset (0) onto the stack
-        valueStack.push(iterator);         // Iterator object
-        valueStack.push(nextMethod);       // next() method
-        valueStack.push(new JSNumber(0));  // Catch offset (placeholder)
-    }
-
-    // ==================== Bitwise Operation Handlers ====================
-
-    private void handleForInEnd() {
-        // Clean up the enumerator from the stack
-        JSStackValue stackValue = valueStack.popStackValue();
-        if (!(stackValue instanceof JSInternalValue internal) ||
-                !(internal.value() instanceof JSForInEnumerator)) {
-            throw new JSVirtualMachineException("Invalid for-in enumerator in FOR_IN_END");
-        }
-        // Just pop it, no need to do anything else
-    }
-
-    private void handleForInNext() {
-        // The enumerator should be on top of the stack (peek at it, don't pop)
-        JSStackValue stackValue = valueStack.popStackValue();
-
-        if (!(stackValue instanceof JSInternalValue internal) ||
-                !(internal.value() instanceof JSForInEnumerator enumerator)) {
-            throw new JSVirtualMachineException("Invalid for-in enumerator");
-        }
-
-        // Get the next key from the enumerator
-        JSValue nextKey = enumerator.next();
-
-        // Push enumerator back first (so it stays at same position)
-        valueStack.pushStackValue(new JSInternalValue(enumerator));
-
-        // Then push the key onto the stack
-        valueStack.push(nextKey);
-    }
-
-    private void handleForInStart() {
-        // Pop the object from the stack
-        JSValue obj = valueStack.pop();
-
-        // Create a for-in enumerator
-        JSForInEnumerator enumerator = new JSForInEnumerator(obj);
-
-        // Push the enumerator onto the stack (wrapped in a special internal object)
-        // We'll use JSInternalValue to hold it
-        valueStack.pushStackValue(new JSInternalValue(enumerator));
-    }
-
-    private void handleForOfNext(int depth) {
-        // Stack layout: ... iter next catch_offset [depth values] (bottom to top)
-        // The depth parameter tells us how many values are between catch_offset and top
-        // Following QuickJS: offset = -3 - depth
-        // iter is at sp[offset] = sp[-3-depth], next is at sp[offset+1] = sp[-2-depth]
-
-        // Pop depth values temporarily
-        List<JSValue> tempValues = new ArrayList<>(depth);
-        for (int i = 0; i < depth; i++) {
-            tempValues.add(valueStack.pop());
-        }
-        // Now top of stack is catch_offset
-        JSValue catchOffset = valueStack.pop();
-
-        // Now peek next method and iterator (don't pop - they stay for next iteration)
-        // Stack is now: ... iter next (top)
-        JSValue nextMethod = valueStack.peek(0);  // next method (top)
-        JSValue iterator = valueStack.peek(1);    // iterator object (below next)
-
-        // Call iterator.next()
-        if (!(nextMethod instanceof JSFunction nextFunc)) {
-            String actualType = nextMethod == null ? "null" : nextMethod.getClass().getSimpleName();
-            String iterType = iterator == null ? "null" : iterator.getClass().getSimpleName();
-            throw new JSVirtualMachineException(
-                    "Next method must be a function in FOR_OF_NEXT (nextMethod=" + actualType + ", iterator=" + iterType + ")"
-            );
-        }
-
-        JSValue result = nextFunc.call(context, iterator, new JSValue[0]);
-
-        // For sync iterators, extract value and done from the result object
-        // QuickJS FOR_OF_NEXT pushes: iter, next, catch_offset, value, done
-        // So we need to extract {value, done} from result
-
-        if (!(result instanceof JSObject resultObj)) {
-            throw new JSVirtualMachineException("Iterator result must be an object");
-        }
-
-        // Get the value property
-        JSValue value = resultObj.get("value");
-        if (value == null) {
-            value = JSUndefined.INSTANCE;
-        }
-
-        // Get the done property
-        JSValue doneValue = resultObj.get("done");
-        boolean done = false;
-        if (doneValue instanceof JSBoolean boolVal) {
-            done = boolVal.isBooleanTrue();
-        }
-
-        // Push catch_offset back, then restore temp values, then push value and done
-        valueStack.push(catchOffset);
-        for (int i = tempValues.size() - 1; i >= 0; i--) {
-            valueStack.push(tempValues.get(i));
-        }
-        valueStack.push(value);
-        valueStack.push(done ? JSBoolean.TRUE : JSBoolean.FALSE);
-    }
-
-    private void handleForOfStart() {
-        // Pop the iterable from the stack
-        JSValue iterable = valueStack.pop();
-
-        // Auto-box primitives (strings, numbers, etc.) to access their Symbol.iterator
-        JSObject iterableObj;
-        if (iterable instanceof JSObject obj) {
-            iterableObj = obj;
-        } else {
-            // Try to auto-box the primitive
-            iterableObj = toObject(iterable);
-            if (iterableObj == null) {
-                throw new JSVirtualMachineException("Object is not iterable");
-            }
-        }
-
-        // Get Symbol.iterator method
-        JSValue iteratorMethod = iterableObj.get(PropertyKey.fromSymbol(JSSymbol.ITERATOR));
-
-        if (!(iteratorMethod instanceof JSFunction iteratorFunc)) {
-            throw new JSVirtualMachineException("Object is not iterable");
-        }
-
-        // Call the Symbol.iterator method to get an iterator
-        // Use the original iterable value for the 'this' binding, not the boxed version
-        JSValue iterator = iteratorFunc.call(context, iterable, new JSValue[0]);
-
-        if (!(iterator instanceof JSObject iteratorObj)) {
-            throw new JSVirtualMachineException("Iterator method must return an object");
-        }
-
-        // Get the next() method from the iterator
-        JSValue nextMethod = iteratorObj.get(PropertyKey.fromString("next"));
-
-        if (!(nextMethod instanceof JSFunction)) {
-            String actualType = nextMethod == null ? "null" : nextMethod.getClass().getSimpleName();
-            throw new JSVirtualMachineException(
-                    "Iterator must have a next method (got " + actualType + ", iterator=" + iteratorObj.getClass().getSimpleName() + ")"
-            );
-        }
-
-        // Push iterator, next method, and catch offset (0) onto the stack
-        valueStack.push(iterator);         // Iterator object
-        valueStack.push(nextMethod);       // next() method
-        valueStack.push(new JSNumber(0));  // Catch offset (placeholder)
-    }
-
-    private void handleGt() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        boolean result = JSTypeConversions.lessThan(context, right, left);
-        valueStack.push(JSBoolean.valueOf(result));
-    }
-
-    private void handleGte() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        boolean result = JSTypeConversions.lessThan(context, right, left) ||
-                JSTypeConversions.abstractEquals(context, left, right);
-        valueStack.push(JSBoolean.valueOf(result));
-    }
-
-    private void handleIn() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        boolean result = false;
-        if (right instanceof JSObject jsObj) {
-            PropertyKey key = PropertyKey.fromValue(context, left);
-            result = jsObj.has(key);
-        }
-        valueStack.push(JSBoolean.valueOf(result));
-    }
-
-    private void handleInc() {
-        JSValue operand = valueStack.pop();
-        double result = JSTypeConversions.toNumber(context, operand).value() + 1;
-        valueStack.push(new JSNumber(result));
-    }
-
-    private void handleInitialYield() {
-        // Initial yield - generator is being created
-        // In QuickJS, this is where generator creation stops and returns the generator object
-        // For now, just continue - the generator state tracking will handle suspension
-        // The yieldResult will be null, so executeGenerator won't mark it as yielding
-    }
-
-    private void handleInstanceof() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-
-        // Per ECMAScript spec, right must be an object
-        if (!(right instanceof JSObject constructor)) {
-            throw new JSVirtualMachineException("Right-hand side of instanceof is not an object");
-        }
-
-        // Get the prototype property from the constructor (right operand)
-        JSValue prototypeValue = constructor.get("prototype");
-
-        // If the constructor doesn't have a valid prototype property, return false
-        // (This can happen with some built-in functions that aren't constructors)
-        if (!(prototypeValue instanceof JSObject constructorPrototype)) {
-            valueStack.push(JSBoolean.FALSE);
-            return;
-        }
-
-        // If left is not an object, instanceof is false
-        if (!(left instanceof JSObject obj)) {
-            valueStack.push(JSBoolean.FALSE);
-            return;
-        }
-
-        // Walk the prototype chain of left to see if it matches constructor.prototype
-        JSObject currentPrototype = obj.getPrototype();
-
-        while (currentPrototype != null) {
-            if (currentPrototype == constructorPrototype) {
-                valueStack.push(JSBoolean.TRUE);
-                return;
-            }
-            currentPrototype = currentPrototype.getPrototype();
-        }
-
-        valueStack.push(JSBoolean.FALSE);
-    }
-
-    private void handleIsUndefinedOrNull() {
-        JSValue value = valueStack.pop();
-        boolean result = value instanceof JSNull || value instanceof JSUndefined;
-        valueStack.push(result ? JSBoolean.TRUE : JSBoolean.FALSE);
-    }
-
-    // ==================== Comparison Operation Handlers ====================
-
-    private void handleLogicalAnd() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        // Short-circuit: return left if falsy, otherwise right
-        if (JSTypeConversions.toBoolean(left) == JSBoolean.FALSE) {
-            valueStack.push(left);
-        } else {
-            valueStack.push(right);
-        }
-    }
-
-    private void handleLogicalNot() {
-        JSValue operand = valueStack.pop();
-        boolean result = JSTypeConversions.toBoolean(operand) == JSBoolean.FALSE;
-        valueStack.push(JSBoolean.valueOf(result));
-    }
-
-    private void handleLogicalOr() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        // Short-circuit: return left if truthy, otherwise right
-        if (JSTypeConversions.toBoolean(left) == JSBoolean.TRUE) {
-            valueStack.push(left);
-        } else {
-            valueStack.push(right);
-        }
-    }
-
-    private void handleLt() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        boolean result = JSTypeConversions.lessThan(context, left, right);
-        valueStack.push(JSBoolean.valueOf(result));
-    }
-
-    private void handleLte() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        boolean result = JSTypeConversions.lessThan(context, left, right) ||
-                JSTypeConversions.abstractEquals(context, left, right);
-        valueStack.push(JSBoolean.valueOf(result));
-    }
-
-    private void handleMod() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        double result = JSTypeConversions.toNumber(context, left).value() % JSTypeConversions.toNumber(context, right).value();
-        valueStack.push(new JSNumber(result));
-    }
-
-    private void handleMul() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        double result = JSTypeConversions.toNumber(context, left).value() * JSTypeConversions.toNumber(context, right).value();
-        valueStack.push(new JSNumber(result));
-    }
-
-    private void handleNeg() {
-        JSValue operand = valueStack.pop();
-        double result = -JSTypeConversions.toNumber(context, operand).value();
-        valueStack.push(new JSNumber(result));
-    }
-
-    private void handleNeq() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        boolean result = !JSTypeConversions.abstractEquals(context, left, right);
-        valueStack.push(JSBoolean.valueOf(result));
-    }
-
-    private void handleNot() {
-        JSValue operand = valueStack.pop();
-        int result = ~JSTypeConversions.toInt32(context, operand);
-        valueStack.push(new JSNumber(result));
-    }
-
-    // ==================== Logical Operation Handlers ====================
-
-    private void handleNullishCoalesce() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        // Return right if left is null or undefined
-        if (left instanceof JSNull || left instanceof JSUndefined) {
-            valueStack.push(right);
-        } else {
-            valueStack.push(left);
-        }
-    }
-
-    private void handleOr() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        int result = JSTypeConversions.toInt32(context, left) | JSTypeConversions.toInt32(context, right);
-        valueStack.push(new JSNumber(result));
-    }
-
-    private void handlePlus() {
-        JSValue operand = valueStack.pop();
-        double result = JSTypeConversions.toNumber(context, operand).value();
-        valueStack.push(new JSNumber(result));
-    }
-
-    private void handlePostDec() {
-        // POST_DEC: [value] -> [old_value, new_value]
-        // Takes value on top, pushes old value then new value
-        JSValue operand = valueStack.pop();
-        double oldValue = JSTypeConversions.toNumber(context, operand).value();
-        double newValue = oldValue - 1;
-        valueStack.push(new JSNumber(oldValue));
-        valueStack.push(new JSNumber(newValue));
-    }
-
-    // ==================== Type Operation Handlers ====================
-
-    private void handlePostInc() {
-        // POST_INC: [value] -> [old_value, new_value]
-        // Takes value on top, pushes old value then new value
-        JSValue operand = valueStack.pop();
-        double oldValue = JSTypeConversions.toNumber(context, operand).value();
-        double newValue = oldValue + 1;
-        // Diagnostic: log POST_INC operand and produced values
-        System.out.println("POST_INC operand=" + (operand == null ? "null" : operand.getClass().getName() + "(" + operand + ")") +
-                " old=" + oldValue + " new=" + newValue);
-        valueStack.push(new JSNumber(oldValue));
-        valueStack.push(new JSNumber(newValue));
-    }
-
-    private void handleSar() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        int leftInt = JSTypeConversions.toInt32(context, left);
-        int rightInt = JSTypeConversions.toInt32(context, right);
-        valueStack.push(new JSNumber(leftInt >> (rightInt & 0x1F)));
-    }
-
-    // ==================== Async Operation Handlers ====================
-
-    private void handleShl() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        int leftInt = JSTypeConversions.toInt32(context, left);
-        int rightInt = JSTypeConversions.toInt32(context, right);
-        valueStack.push(new JSNumber(leftInt << (rightInt & 0x1F)));
-    }
-
-    // ==================== Function Call Handlers ====================
-
-    private void handleShr() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        int leftInt = JSTypeConversions.toInt32(context, left);
-        int rightInt = JSTypeConversions.toInt32(context, right);
-        valueStack.push(new JSNumber((leftInt >>> (rightInt & 0x1F)) & 0xFFFFFFFFL));
-    }
-
-    private void handleStrictEq() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        boolean result = JSTypeConversions.strictEquals(left, right);
-        valueStack.push(JSBoolean.valueOf(result));
-    }
-
-    private void handleStrictNeq() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        boolean result = !JSTypeConversions.strictEquals(left, right);
-        valueStack.push(JSBoolean.valueOf(result));
-    }
-
-    private void handleSub() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        double result = JSTypeConversions.toNumber(context, left).value() - JSTypeConversions.toNumber(context, right).value();
-        valueStack.push(new JSNumber(result));
-    }
-
-    private void handleTypeof() {
-        JSValue operand = valueStack.pop();
-        String type = JSTypeChecking.typeof(operand);
-        valueStack.push(new JSString(type));
-    }
-
-    private void handleXor() {
-        JSValue right = valueStack.pop();
-        JSValue left = valueStack.pop();
-        int result = JSTypeConversions.toInt32(context, left) ^ JSTypeConversions.toInt32(context, right);
-        valueStack.push(new JSNumber(result));
-    }
-
-    private void handleYield() {
-        // Check if we should skip this yield (resuming from later point)
-        if (yieldSkipCount > 0) {
-            yieldSkipCount--;
-            // Don't yield - just continue execution
-            // The value is already on the stack from the yield expression
-            return;
-        }
-
-        // Pop the yielded value from stack
-        JSValue value = valueStack.pop();
-
-        // Create yield result to signal suspension
-        yieldResult = new YieldResult(YieldResult.Type.YIELD, value);
-
-        // Push the value back so it can be returned
-        valueStack.push(value);
-    }
-
-    // ==================== Generator Operation Handlers ====================
-
-    private void handleYieldStar() {
-        // TODO: Implement yield* (delegating yield)
-        JSValue value = valueStack.pop();
-        yieldResult = new YieldResult(YieldResult.Type.YIELD_STAR, value);
-        valueStack.push(value);
+        return executeGenerator(state);
     }
 
     /**
-     * Invoke proxy apply trap when calling a proxy as a function.
-     * Based on QuickJS js_proxy_call (quickjs.c:50338).
+     * Leave the frame of a bytecode activation for good, by a return, a tail call or an exception that no handler in it
+     * catches. A suspension (yield, await) is not an exit: it goes through {@link #requestOpcodeReturnFromExecute} and
+     * keeps the frame's VarRefs open for the resumption.
+     */
+    void finalizeExecuteReturn(StackFrame frame) {
+        frame.closeVarRefsOnExit();
+        restoreExecuteCallerState(frame.restoreStackTop, frame.previousFrame, frame.savedStrictMode);
+    }
+
+    JSValue getArgumentValue(int index) {
+        return currentFrame.getArgument(index);
+    }
+
+    JSString getComputedNameString(JSValue keyValue) {
+        if (keyValue instanceof JSSymbol symbol) {
+            return symbolName(symbol);
+        }
+        JSPropertyKey key = JSPropertyKey.fromValue(context, keyValue);
+        if (key.isSymbol()) {
+            return symbolName(key.asSymbol());
+        }
+        return new JSString(key.toPropertyString());
+    }
+
+    public StackFrame getCurrentFrame() {
+        return currentFrame;
+    }
+
+    public JSValue getLastConstructorThisArg() {
+        return lastConstructorThisArg;
+    }
+
+    /**
+     * Get the last yield result from generator execution. Used to check if the yield was a yield* (delegation).
+     */
+    public YieldResult getLastYieldResult() {
+        return yieldResult;
+    }
+
+    JSValue incrementNumericValue(JSValue numeric, int delta) {
+        if (numeric instanceof JSBigInt bigInt) {
+            return delta >= 0 ? bigInt.add(BIGINT_ONE) : bigInt.subtract(BIGINT_ONE);
+        }
+        return JSNumber.of(((JSNumber) numeric).value() + delta);
+    }
+
+    JSValue incrementValue(JSValue value, int delta) {
+        return incrementNumericValue(toNumericValue(value), delta);
+    }
+
+    void initializeConstantValueIfNeeded(JSValue constantValue) {
+        if (constantValue instanceof JSFunction functionValue) {
+            functionValue.initializePrototypeChain(context);
+        } else if (constantValue instanceof JSObject objectValue) {
+            ensureConstantObjectPrototype(objectValue);
+        }
+    }
+
+    private boolean isErrorConstructorType(JSConstructorType constructorType) {
+        return switch (constructorType) {
+            case ERROR, EVAL_ERROR, RANGE_ERROR, REFERENCE_ERROR, SYNTAX_ERROR, TYPE_ERROR, URI_ERROR, AGGREGATE_ERROR,
+                    SUPPRESSED_ERROR ->
+                true;
+            default -> false;
+        };
+    }
+
+    private boolean isExcludedPropertyKey(Set<JSPropertyKey> excludedKeys, JSPropertyKey key) {
+        if (excludedKeys == null || excludedKeys.isEmpty()) {
+            return false;
+        }
+        if (excludedKeys.contains(key)) {
+            return true;
+        }
+        long canonicalIndex = key.toArrayIndex();
+        if (canonicalIndex < 0 || canonicalIndex > Integer.MAX_VALUE) {
+            return false;
+        }
+        if (excludedKeys.contains(JSPropertyKey.fromIndex((int) canonicalIndex))) {
+            return true;
+        }
+        return excludedKeys.contains(JSPropertyKey.fromIndexString(canonicalIndex));
+    }
+
+    boolean isUninitialized(JSValue value) {
+        return value == UNINITIALIZED_MARKER;
+    }
+
+    NumericPair numericPair(JSValue left, JSValue right) {
+        JSValue leftNumeric = toNumericValue(left);
+        if (pendingException != null) {
+            return null;
+        }
+        JSValue rightNumeric = toNumericValue(right);
+        if (pendingException != null) {
+            return null;
+        }
+        boolean leftIsBigInt = leftNumeric instanceof JSBigInt;
+        boolean rightIsBigInt = rightNumeric instanceof JSBigInt;
+        if (leftIsBigInt != rightIsBigInt) {
+            throwMixedBigIntTypeError();
+            return null;
+        }
+        return new NumericPair(leftNumeric, rightNumeric, leftIsBigInt);
+    }
+
+    boolean ordinaryHasInstance(JSValue constructorValue, JSValue objectValue) {
+        if (constructorValue instanceof JSBoundFunction boundFunction) {
+            return ordinaryHasInstance(boundFunction.getTarget(), objectValue);
+        }
+        if (!(objectValue instanceof JSObject object)) {
+            return false;
+        }
+        if (!(constructorValue instanceof JSObject constructorObject)) {
+            return false;
+        }
+
+        JSValue prototypeValue = constructorObject.get(JSPropertyKey.PROTOTYPE);
+        if (context.hasPendingException()) {
+            JSValue pendingException = context.getPendingException();
+            if (pendingException instanceof JSError jsError) {
+                throw new JSVirtualMachineException(jsError);
+            }
+            throw new JSVirtualMachineException("instanceof check failed");
+        }
+        if (!(prototypeValue instanceof JSObject constructorPrototype)) {
+            throw new JSVirtualMachineException(context.throwTypeError("Function has non-object prototype '"
+                    + JSCall.describeValue(prototypeValue) + "' in instanceof check"));
+        }
+
+        JSObject currentPrototype = object.getPrototype();
+        while (currentPrototype != null) {
+            if (currentPrototype == constructorPrototype) {
+                return true;
+            }
+            currentPrototype = currentPrototype.getPrototype();
+        }
+        return false;
+    }
+
+    /**
+     * Invoke proxy apply trap when calling a proxy as a function. Based on QuickJS js_proxy_call (quickjs.c:50338).
      *
-     * @param proxy   The proxy being called
-     * @param thisArg The 'this' value for the call
-     * @param args    The arguments
+     * @param proxy
+     *            The proxy being called
+     * @param thisArg
+     *            The 'this' value for the call
+     * @param args
+     *            The arguments
      * @return The result of the call
      */
-    private JSValue proxyApply(JSProxy proxy, JSValue thisArg, JSValue[] args) {
-        // Following QuickJS js_proxy_call:
-        // Check if target is callable BEFORE checking for apply trap
+    JSValue proxyApply(JSProxy proxy, JSValue thisArg, JSValue[] args) {
+        if (proxy.isRevoked()) {
+            throw new JSException(context.throwTypeError("Cannot perform 'apply' on a proxy that has been revoked"));
+        }
+
         JSValue target = proxy.getTarget();
-        if (!(target instanceof JSFunction)) {
+        if (!JSTypeChecking.isFunction(target)) {
             throw new JSException(context.throwTypeError("proxy is not a function"));
         }
 
-        // Get the apply trap from the handler
         JSValue applyTrap = proxy.getHandler().get("apply");
-
-        // If no apply trap, forward to target
-        if (applyTrap == JSUndefined.INSTANCE || applyTrap == null) {
-            // Forward call to target
-            if (target instanceof JSNativeFunction nativeFunc) {
-                return nativeFunc.call(context, thisArg, args);
-            } else if (target instanceof JSBytecodeFunction bytecodeFunc) {
-                return execute(bytecodeFunc, thisArg, args);
-            } else {
-                return JSUndefined.INSTANCE;
-            }
+        if (applyTrap instanceof JSNull) {
+            applyTrap = JSUndefined.INSTANCE;
         }
 
-        // Check that apply trap is a function
+        if (JSTypeChecking.isUndefinedOrMissing(applyTrap)) {
+            if (target instanceof JSProxy targetProxy) {
+                return proxyApply(targetProxy, thisArg, args);
+            }
+            if (target instanceof JSNativeFunction nativeFunc) {
+                return nativeFunc.call(context, thisArg, args);
+            }
+            if (target instanceof JSBytecodeFunction bytecodeFunc) {
+                return execute(bytecodeFunc, thisArg, args);
+            }
+            if (target instanceof JSFunction targetFunc) {
+                return targetFunc.call(context, thisArg, args);
+            }
+            return JSUndefined.INSTANCE;
+        }
+
         if (!(applyTrap instanceof JSFunction applyFunc)) {
             throw new JSException(context.throwTypeError("apply trap is not a function"));
         }
 
-        // Create arguments array
-        JSArray argArray = context.createJSArray(0, args.length);
-        for (JSValue arg : args) {
-            argArray.push(arg);
-        }
+        JSArray argArray = context.createJSArray(args);
 
-        // Call the apply trap: apply(target, thisArg, argArray)
-        JSValue[] trapArgs = new JSValue[]{
-                proxy.getTarget(),
-                thisArg,
-                argArray
-        };
-
-        if (applyFunc instanceof JSNativeFunction nativeFunc) {
-            return nativeFunc.call(context, proxy.getHandler(), trapArgs);
-        } else if (applyFunc instanceof JSBytecodeFunction bytecodeFunc) {
-            return execute(bytecodeFunc, proxy.getHandler(), trapArgs);
-        } else {
-            return JSUndefined.INSTANCE;
-        }
+        JSValue[] trapArgs = new JSValue[]{proxy.getTarget(), thisArg, argArray};
+        return applyFunc.call(context, proxy.getHandler(), trapArgs);
     }
 
     /**
-     * Invoke proxy construct trap when calling a proxy with 'new'.
-     * Based on QuickJS js_proxy_call_constructor (quickjs.c:50304).
+     * Invoke proxy construct trap when calling a proxy with 'new'. Based on QuickJS js_proxy_call_constructor
+     * (quickjs.c:50304).
      *
-     * @param proxy The proxy being constructed
-     * @param args  The arguments
+     * @param proxy
+     *            The proxy being constructed
+     * @param args
+     *            The arguments
      * @return The constructed object
      */
-    private JSValue proxyConstruct(JSProxy proxy, JSValue[] args) {
-        // Following QuickJS: target is already validated as a constructor
-        // by the caller (handleCallConstructor)
-        JSValue target = proxy.getTarget();
-
-        // Get the construct trap from the handler
-        JSValue constructTrap = proxy.getHandler().get("construct");
-
-        // If no construct trap, forward to target
-        if (constructTrap == JSUndefined.INSTANCE || constructTrap == null) {
-            // Forward to target constructor
-            // Create a new instance
-            JSObject instance = new JSObject();
-            if (target instanceof JSObject targetObj) {
-                context.transferPrototype(instance, targetObj);
-            }
-
-            // Call the function with the new instance as 'this'
-            // Target is already validated as JSFunction by caller
-            JSValue result;
-            if (target instanceof JSNativeFunction nativeFunc) {
-                result = nativeFunc.call(context, instance, args);
-            } else if (target instanceof JSBytecodeFunction bytecodeFunc) {
-                result = execute(bytecodeFunc, instance, args);
-            } else {
-                // Should never reach here since target is validated as JSFunction
-                return instance;
-            }
-
-            // If function returned an object, use that; otherwise use instance
-            if (result instanceof JSObject) {
-                return result;
-            } else {
-                return instance;
-            }
+    JSValue proxyConstruct(JSProxy proxy, JSValue[] args, JSValue newTarget) {
+        if (proxy.isRevoked()) {
+            throw new JSException(
+                    context.throwTypeError("Cannot perform 'construct' on a proxy that has been revoked"));
         }
 
-        // Check that construct trap is a function
+        JSValue target = proxy.getTarget();
+        if (!JSTypeChecking.isConstructor(target)) {
+            throw new JSException(context.throwTypeError("proxy is not a constructor"));
+        }
+
+        JSValue constructTrap = proxy.getHandler().get("construct");
+        if (constructTrap instanceof JSNull) {
+            constructTrap = JSUndefined.INSTANCE;
+        }
+
+        if (JSTypeChecking.isUndefinedOrMissing(constructTrap)) {
+            // ES2024 10.5.13 step 7: If trap is undefined, return ? Construct(target, args, newTarget)
+            if (target instanceof JSProxy targetProxy) {
+                return proxyConstruct(targetProxy, args, newTarget);
+            }
+            if (target instanceof JSFunction targetFunc) {
+                JSValue result = constructFunction(targetFunc, args, newTarget);
+                if (result == null) {
+                    throw new JSException(context.getPendingException());
+                }
+                return result;
+            }
+            throw new JSException(context.throwTypeError("proxy target is not a constructor"));
+        }
+
         if (!(constructTrap instanceof JSFunction constructFunc)) {
             throw new JSException(context.throwTypeError("construct trap is not a function"));
         }
 
-        // Create arguments array
-        JSArray argArray = context.createJSArray(0, args.length);
-        for (JSValue arg : args) {
-            argArray.push(arg);
-        }
+        JSArray argArray = context.createJSArray(args);
 
-        // Call the construct trap: construct(target, argArray, newTarget)
-        // newTarget is the proxy itself
-        JSValue[] trapArgs = new JSValue[]{
-                target,
-                argArray,
-                proxy  // newTarget
-        };
+        JSValue[] trapArgs = new JSValue[]{target, argArray, newTarget};
 
-        JSValue result;
-        if (constructFunc instanceof JSNativeFunction nativeFunc) {
-            result = nativeFunc.call(context, proxy.getHandler(), trapArgs);
-        } else if (constructFunc instanceof JSBytecodeFunction bytecodeFunc) {
-            result = execute(bytecodeFunc, proxy.getHandler(), trapArgs);
-        } else {
-            return JSUndefined.INSTANCE;
-        }
+        JSValue result = constructFunc.call(context, proxy.getHandler(), trapArgs);
 
-        // Validate that construct trap returned an object
         if (!(result instanceof JSObject)) {
-            throw new JSException(context.throwTypeError(
-                    "'construct' on proxy: trap returned non-object ('" +
-                            JSTypeConversions.toString(context, result) +
-                            "')"));
+            throw new JSException(context.throwTypeError("'construct' on proxy: trap returned non-object ('"
+                    + JSTypeConversions.toString(context, result) + "')"));
         }
 
         return result;
     }
 
-    private void resetPropertyAccessTracking() {
-        this.propertyAccessChain.setLength(0);
-        this.propertyAccessLock = false;
+    JSValue readReferenceValue(StackFrame frame, Opcode makeRefOpcode, int refIndex) {
+        JSValue referenceValue;
+        switch (makeRefOpcode) {
+            case MAKE_LOC_REF -> {
+                if (refIndex < 0 || refIndex >= frame.getLocals().length) {
+                    return JSUndefined.INSTANCE;
+                }
+                referenceValue = frame.getLocals()[refIndex];
+            }
+            case MAKE_ARG_REF -> {
+                if (refIndex < 0 || refIndex >= frame.getArgumentCount()) {
+                    return JSUndefined.INSTANCE;
+                }
+                referenceValue = frame.getArgument(refIndex);
+            }
+            case MAKE_VAR_REF_REF -> referenceValue = frame.getVarRef(refIndex);
+            default -> {
+                return JSUndefined.INSTANCE;
+            }
+        }
+        if (isUninitialized(referenceValue)) {
+            throwVariableUninitializedReferenceError();
+        }
+        return referenceValue;
+    }
+
+    void requestOpcodeReturnFromExecute(StackFrame frame, JSValue returnValue) {
+        restoreExecuteCallerState(frame.restoreStackTop, frame.previousFrame, frame.savedStrictMode);
+        frame.returnValue = returnValue;
+        frame.opcodeRequestedReturn = true;
     }
 
     /**
-     * Safely convert an exception object to a string without calling JavaScript methods.
-     * This is used when already in an exception state to avoid cascading failures.
+     * Release the VM's retained execution state.
+     * <p>
+     * Called from {@link JSContext#close()}. The value stack alone is up to 65,536 slots, and every slot that still
+     * holds a value pins whatever object graph that value references.
      */
-    private String safeExceptionToString(JSContext context, JSValue exception) {
+    public void reset() {
+        valueStack.setStackTop(0);
+        currentFrame = null;
+        activeGeneratorState = null;
+        generatorResumeRecords = List.of();
+        generatorResumeIndex = 0;
+        pendingException = null;
+        awaitSuspensionPromise = null;
+        yieldResult = null;
+        lastConstructorThisArg = null;
+        tailCallPending = null;
+        generatorReturnValue = null;
+        Arrays.fill(smallArgsBuffer, null);
+        singleArgBuffer[0] = null;
+    }
+
+    void restoreExecuteCallerState(int restoreStackTop, StackFrame previousFrame, boolean savedStrictMode) {
+        // setStackTop rather than a raw field write: it clears the frame's vacated operand slots so
+        // the values they held stop pinning object graphs.
+        valueStack.setStackTop(restoreStackTop);
+        currentFrame = previousFrame;
+        if (savedStrictMode) {
+            context.enterStrictMode();
+        } else {
+            context.exitStrictMode();
+        }
+    }
+
+    private void restoreGeneratorFrame(StackFrame frame, int frameStackBase,
+            JSGeneratorState generatorStateForExecution) {
+        valueStack.stackTop = frameStackBase;
+        JSStackValue[] suspendedStackValues = generatorStateForExecution.getSuspendedStackValues();
+        if (suspendedStackValues != null && suspendedStackValues.length > 0) {
+            // The generator can resume above the depth it was suspended at.
+            valueStack.ensureCapacity(frameStackBase + suspendedStackValues.length);
+            System.arraycopy(suspendedStackValues, 0, valueStack.stack, frameStackBase, suspendedStackValues.length);
+        }
+        frame.sp = frameStackBase + (suspendedStackValues == null ? 0 : suspendedStackValues.length);
+        int suspendedProgramCounter = generatorStateForExecution.getSuspendedProgramCounter();
+        frame.pc = suspendedProgramCounter;
+        YieldResult.Type yieldType = generatorStateForExecution.getLastYieldType();
+        JSGeneratorState.ResumeRecord pendingResumeRecord = generatorStateForExecution.consumePendingResumeRecord();
+        if (pendingResumeRecord != null) {
+            if (yieldType == YieldResult.Type.YIELD_STAR) {
+                generatorResumeRecords = List.of(pendingResumeRecord);
+                generatorResumeIndex = 0;
+            } else if (yieldType == YieldResult.Type.ASYNC_YIELD_STAR) {
+                // An async yield* step resumes with what it received and how; its loop delegates the request.
+                frame.push(pendingResumeRecord.value());
+                frame.push(JSNumber.of(switch (pendingResumeRecord.kind()) {
+                    case NEXT -> 0;
+                    case RETURN -> 1;
+                    case THROW -> 2;
+                }));
+            } else if (pendingResumeRecord.kind() == JSGeneratorState.ResumeKind.THROW) {
+                pendingException = pendingResumeRecord.value();
+                context.setPendingException(pendingResumeRecord.value());
+            } else if (pendingResumeRecord.kind() == JSGeneratorState.ResumeKind.RETURN) {
+                generatorReturnValue = pendingResumeRecord.value();
+                pendingException = GENERATOR_RETURN_SIGNAL;
+                context.setPendingException(GENERATOR_RETURN_SIGNAL);
+            } else if (yieldType != YieldResult.Type.INITIAL_YIELD) {
+                // INITIAL_YIELD starts the body with no input (QuickJS exec_no_arg). Only a yield expression
+                // or an await consumes the value supplied on resumption.
+                frame.push(pendingResumeRecord.value());
+            }
+        }
+    }
+
+    /**
+     * Safely convert an exception object to a string without calling JavaScript methods. This is used when already in
+     * an exception state to avoid cascading failures.
+     * <p>
+     * Own data properties only. {@code JSObject.get} invokes accessors, so reading {@code message} that way ran
+     * arbitrary user code <em>during</em> exception unwinding — exactly the cascading failure this method exists to
+     * prevent — and the {@code catch (Exception e)} around it hid whatever that code did, including a second pending
+     * exception overwriting the one being reported.
+     *
+     * @param exception
+     *            the thrown value
+     * @return a description of the thrown value built without running any script
+     */
+    String safeExceptionToString(JSValue exception) {
         if (exception == null) {
             return "null";
         }
@@ -2490,129 +1301,362 @@ public final class VirtualMachine {
             return exception.toString();
         }
 
-        // Try to get the message property directly (without calling getters or toString)
-        // This avoids calling JavaScript code which might fail in exception state
-        try {
-            JSValue messageValue = exceptionObj.get(PropertyKey.fromString("message"), null);
-            if (messageValue instanceof JSString msgStr) {
-                return msgStr.value();
-            } else if (messageValue != null && !(messageValue instanceof JSUndefined)) {
-                return messageValue.toString();
-            }
-        } catch (Exception e) {
-            // Ignore errors when getting message
+        String message = ownDataPropertyAsString(exceptionObj, JSPropertyKey.MESSAGE);
+        if (message != null) {
+            return message;
         }
-
-        // Try to get the name property
-        try {
-            JSValue nameValue = exceptionObj.get(PropertyKey.fromString("name"), null);
-            if (nameValue instanceof JSString nameStr) {
-                return nameStr.value();
-            }
-        } catch (Exception e) {
-            // Ignore errors when getting name
+        String name = ownDataPropertyAsString(exceptionObj, JSPropertyKey.NAME);
+        if (name != null) {
+            return name;
         }
 
         // Fall back to Java toString
         return exceptionObj.toString();
     }
 
-    /**
-     * Convert a value to an object (auto-boxing for primitives).
-     * Returns null for null and undefined.
-     * Since JSFunction now extends JSObject, functions are already objects.
-     */
-    private JSObject toObject(JSValue value) {
-        // JSFunction extends JSObject, so this handles both objects and functions
-        if (value instanceof JSObject jsObj) {
-            return jsObj;
+    void saveActiveGeneratorSuspendedExecutionState(StackFrame frame, int programCounter, JSStackValue[] stack,
+            int stackTop, int stackBase) {
+        if (activeGeneratorState == null) {
+            return;
         }
+        int stackLength = Math.max(0, stackTop - stackBase);
+        JSStackValue[] suspendedStackValues = EMPTY_SUSPENDED_STACK;
+        if (stackLength > 0) {
+            suspendedStackValues = new JSStackValue[stackLength];
+            System.arraycopy(stack, stackBase, suspendedStackValues, 0, stackLength);
+        }
+        activeGeneratorState.saveSuspendedExecutionState(frame, programCounter, suspendedStackValues);
+    }
 
-        if (value instanceof JSNull || value instanceof JSUndefined) {
+    void setArgumentValue(int index, JSValue value) {
+        // A write through PUT_ARG also updates its corresponding simple parameter binding, if any.
+        currentFrame.setArgument(index, value);
+    }
+
+    /**
+     * Set an execution deadline for the VM: once it passes, {@link #checkExecutionInterrupt()} ends the evaluation with
+     * a {@link JSTerminationException}. The deadline is converted to a {@link System#nanoTime()} reading, so a change
+     * to the wall clock afterwards does not move it; a deadline more than {@link #MAX_EXECUTION_DEADLINE_MILLIS} away
+     * is that far away.
+     *
+     * @param deadlineMs
+     *            the deadline in {@link System#currentTimeMillis()} milliseconds, or 0 to clear it
+     */
+    public void setExecutionDeadline(long deadlineMs) {
+        if (deadlineMs == 0) {
+            executionDeadlineNanoTime = NO_EXECUTION_DEADLINE;
+        } else {
+            long remainingMs = Math.min(MAX_EXECUTION_DEADLINE_MILLIS,
+                    Math.max(0, deadlineMs - System.currentTimeMillis()));
+            executionDeadlineNanoTime = System.nanoTime() + remainingMs * 1_000_000L;
+        }
+        this.interruptCounter = INTERRUPT_CHECK_INTERVAL;
+    }
+
+    void setObjectName(JSValue objectValue, JSString nameValue) {
+        if (!(objectValue instanceof JSObject object)) {
+            return;
+        }
+        if (objectValue instanceof JSNativeFunction) {
+            object.defineProperty(JSPropertyKey.NAME, nameValue, JSPropertyDescriptor.DataState.Configurable);
+            return;
+        }
+        JSPropertyDescriptor existingNameDescriptor = object.getOwnPropertyDescriptor(JSPropertyKey.NAME);
+        if (existingNameDescriptor != null) {
+            // Match QuickJS js_object_has_name():
+            // - accessor or non-data descriptors count as already named
+            // - data descriptors with non-string values count as already named
+            // - data descriptors with non-empty string values count as already named
+            // only empty-string data name can be replaced.
+            if (!existingNameDescriptor.isDataDescriptor() || !existingNameDescriptor.hasValue()) {
+                return;
+            }
+            JSValue existingNameValue = existingNameDescriptor.getValue();
+            if (!(existingNameValue instanceof JSString existingNameString)) {
+                return;
+            }
+            if (!existingNameString.value().isEmpty()) {
+                return;
+            }
+        }
+        object.defineProperty(JSPropertyKey.NAME, nameValue, JSPropertyDescriptor.DataState.Configurable);
+    }
+
+    JSValue shiftBigInt(JSBigInt value, JSBigInt shiftCount, boolean leftShiftOperator) {
+        BigInteger count = shiftCount.value();
+        boolean countPositive = count.signum() >= 0;
+        boolean performLeftShift = leftShiftOperator == countPositive;
+        BigInteger magnitude = count.abs();
+        if (magnitude.bitLength() > 31) {
+            if (performLeftShift) {
+                pendingException = context.throwRangeError("BigInt shift count is too large");
+                return JSUndefined.INSTANCE;
+            }
+            return new JSBigInt(value.value().signum() < 0 ? -1 : 0);
+        }
+        int shift = magnitude.intValue();
+        return performLeftShift ? value.shiftLeft(shift) : value.shiftRight(shift);
+    }
+
+    boolean shouldUseMappedArguments(JSFunction function) {
+        return function instanceof JSBytecodeFunction bytecodeFunction && !bytecodeFunction.isStrict()
+                && !bytecodeFunction.isArrow() && !bytecodeFunction.hasParameterExpressions();
+    }
+
+    /**
+     * Return a reusable 1-element args array containing the given value. The returned array is owned by this VM —
+     * callers must not retain it.
+     */
+    JSValue[] singleArg(JSValue value) {
+        singleArgBuffer[0] = value;
+        return singleArgBuffer;
+    }
+
+    /** The frame below a tail activation, or the VM itself at top level. Null means no driver is active. */
+    private Object tailCallBoundary() {
+        return currentFrame != null ? currentFrame : this;
+    }
+
+    JSValue throwMixedBigIntTypeError() {
+        pendingException = context.throwTypeError("Cannot mix BigInt and other types, use explicit conversions");
+        return JSUndefined.INSTANCE;
+    }
+
+    void throwVariableUninitializedReferenceError() {
+        throwVariableUninitializedReferenceError(null);
+    }
+
+    /**
+     * Raise the temporal-dead-zone ReferenceError, naming the variable when it is known.
+     * <p>
+     * A message that names nothing, such as {@code "variable is uninitialized"}, would give the developer nothing to go
+     * on for a TDZ error in a large function, even though the local variable names are in the bytecode. The wording
+     * matches V8's, which the engine is tested against.
+     *
+     * @param variableName
+     *            the variable's name, or {@code null} when it is not recoverable
+     */
+    void throwVariableUninitializedReferenceError(String variableName) {
+        String message = variableName == null || variableName.isEmpty()
+                ? "Cannot access a variable before initialization"
+                : "Cannot access '" + variableName + "' before initialization";
+        throw new JSVirtualMachineException(context.throwReferenceError(message));
+    }
+
+    JSValue toNumericValue(JSValue value) {
+        JSValue primitive;
+        try {
+            primitive = JSTypeConversions.toPrimitive(context, value, JSTypeConversions.PreferredType.NUMBER);
+        } catch (JSVirtualMachineException e) {
+            captureVMException(e);
+            return JSNumber.of(Double.NaN);
+        }
+        capturePendingException();
+        if (primitive instanceof JSBigInt || primitive instanceof JSNumber) {
+            return primitive;
+        }
+        JSValue result = JSTypeConversions.toNumber(context, primitive);
+        capturePendingException();
+        return result;
+    }
+
+    /**
+     * Convert a value to an object (auto-boxing for primitives). Returns null for null and undefined. Since JSFunction
+     * now extends JSObject, functions are already objects.
+     */
+    JSObject toObject(JSValue value) {
+        return JSTypeConversions.toObject(context, value);
+    }
+
+    /**
+     * Convert a runtime value to an ECMAScript property key value (string or symbol).
+     */
+    JSValue toPropertyKeyValue(JSValue rawKey) {
+        JSPropertyKey key = JSPropertyKey.fromValue(context, rawKey);
+        if (key.isSymbol()) {
+            return key.asSymbol();
+        }
+        if (key.isIndex()) {
+            return JSNumber.of(key.asIndex());
+        }
+        String keyString = key.asString();
+        return new JSString(keyString != null ? keyString : key.toPropertyString());
+    }
+
+    /**
+     * Try a getter whose entire body is PUSH_THIS, GET_FIELD, RETURN. An implicit call has no argument slots to reuse,
+     * so the receiver must fit above the caller's published stack top. The field method checks the receiver binding,
+     * depth and interrupt budget and reads only cached data properties.
+     *
+     * @return the field value, or null to call the getter normally
+     */
+    public JSValue tryFieldGetter(JSBytecodeFunction function, JSObject receiver) {
+        byte[] code = function.getBytecode().getInstructions();
+        if (code.length != 1 + OpcodeCodes.SIZE_I32 + 1 || code[code.length - 1] != OpcodeCodes.RETURN) {
             return null;
         }
+        StackFrame caller = currentFrame;
+        int top = valueStack.stackTop;
+        if (caller == null || pendingException != null || top >= valueStack.stack.length
+                || !function.isDirectlyCallable(context)) {
+            return null;
+        }
+        JSValue result = Interpreter.tryFieldMethod(caller, function, receiver, caller.sp);
+        if (result != null) {
+            // PUSH_THIS would overwrite a discarded operand here and RETURN would release it.
+            valueStack.stack[top] = null;
+        }
+        return result;
+    }
 
-        // Auto-box primitives
-        if (value instanceof JSString str) {
-            // Get String.prototype from global object
-            JSObject global = context.getGlobalObject();
-            JSValue stringCtor = global.get("String");
-            if (stringCtor instanceof JSObject ctorObj) {
-                JSValue prototype = ctorObj.get("prototype");
-                if (prototype instanceof JSObject protoObj) {
-                    // Create a temporary wrapper object with String.prototype
-                    JSObject wrapper = new JSObject();
-                    wrapper.setPrototype(protoObj);
-                    // Store the primitive value
-                    wrapper.setPrimitiveValue(str);
-                    // Add length property as own property (shadows prototype's length)
-                    // This is a data property with the actual string length
-                    wrapper.defineProperty(PropertyKey.fromString("length"),
-                            PropertyDescriptor.dataDescriptor(new JSNumber(str.value().length()), false, false, false));
-                    return wrapper;
+    void writeReferenceValue(StackFrame frame, Opcode makeRefOpcode, int refIndex, JSValue value) {
+        switch (makeRefOpcode) {
+            case MAKE_LOC_REF -> {
+                if (refIndex >= 0 && refIndex < frame.getLocals().length) {
+                    if (isUninitialized(frame.getLocals()[refIndex])) {
+                        throwVariableUninitializedReferenceError(localVariableName(frame, refIndex));
+                    }
+                    frame.getLocals()[refIndex] = value;
                 }
             }
-        }
-
-        if (value instanceof JSNumber num) {
-            // Get Number.prototype from global object
-            JSObject global = context.getGlobalObject();
-            JSValue numberCtor = global.get("Number");
-            if (numberCtor instanceof JSObject ctorObj) {
-                JSValue prototype = ctorObj.get("prototype");
-                if (prototype instanceof JSObject protoObj) {
-                    JSObject wrapper = new JSObject();
-                    wrapper.setPrototype(protoObj);
-                    wrapper.setPrimitiveValue(num);
-                    return wrapper;
+            case MAKE_ARG_REF -> {
+                if (refIndex >= 0 && refIndex < frame.getArgumentCount()) {
+                    frame.setArgument(refIndex, value);
                 }
             }
-        }
-
-        if (value instanceof JSBoolean bool) {
-            // Get Boolean.prototype from global object
-            JSObject global = context.getGlobalObject();
-            JSValue booleanCtor = global.get("Boolean");
-            if (booleanCtor instanceof JSObject ctorObj) {
-                JSValue prototype = ctorObj.get("prototype");
-                if (prototype instanceof JSObject protoObj) {
-                    JSObject wrapper = new JSObject();
-                    wrapper.setPrototype(protoObj);
-                    wrapper.setPrimitiveValue(bool);
-                    return wrapper;
+            case MAKE_VAR_REF_REF -> {
+                if (isUninitialized(frame.getVarRef(refIndex))) {
+                    throwVariableUninitializedReferenceError();
                 }
+                frame.setVarRef(refIndex, value);
+            }
+            default -> {
             }
         }
+    }
 
-        if (value instanceof JSBigInt bigInt) {
-            // Get BigInt.prototype from global object
-            JSObject global = context.getGlobalObject();
-            JSValue bigIntCtor = global.get("BigInt");
-            if (bigIntCtor instanceof JSObject ctorObj) {
-                JSValue prototype = ctorObj.get("prototype");
-                if (prototype instanceof JSObject protoObj) {
-                    JSBigIntObject wrapper = new JSBigIntObject(bigInt);
-                    wrapper.setPrototype(protoObj);
-                    return wrapper;
-                }
-            }
+    /**
+     * Build a diagnostic message for an engine defect that escaped the interpreter loop.
+     *
+     * @param function
+     *            the function being executed
+     * @param frame
+     *            the frame being executed
+     * @param failure
+     *            the escaping exception
+     * @return a message naming the function, the program counter and the failure type
+     */
+    private static String describeInternalFailure(JSBytecodeFunction function, StackFrame frame,
+            RuntimeException failure) {
+        StringBuilder message = new StringBuilder("Internal engine error");
+        message.append(" at pc=").append(frame.pc);
+        if (function != null) {
+            String functionName = function.getName();
+            message.append(" in ")
+                    .append(functionName == null || functionName.isEmpty() ? "<anonymous>" : functionName);
         }
-
-        if (value instanceof JSSymbol sym) {
-            // Get Symbol.prototype from global object
-            JSObject global = context.getGlobalObject();
-            JSValue symbolCtor = global.get("Symbol");
-            if (symbolCtor instanceof JSObject ctorObj) {
-                JSValue prototype = ctorObj.get("prototype");
-                if (prototype instanceof JSObject protoObj) {
-                    // Create a Symbol object wrapper (not a generic JSObject)
-                    JSSymbolObject wrapper = new JSSymbolObject(sym);
-                    wrapper.setPrototype(protoObj);
-                    return wrapper;
-                }
-            }
+        message.append(": ").append(failure.getClass().getName());
+        String failureMessage = failure.getMessage();
+        if (failureMessage != null && !failureMessage.isEmpty()) {
+            message.append(": ").append(failureMessage);
         }
+        return message.toString();
+    }
 
-        return null;
+    /**
+     * Whether a value is the marker a generator's {@code return()} unwinds the body with: a return completion that runs
+     * finally blocks and disposes resources on its way out, which is not an error.
+     *
+     * @param value
+     *            the value
+     * @return true for the marker
+     */
+    public static boolean isGeneratorReturnSignal(JSValue value) {
+        return value == GENERATOR_RETURN_SIGNAL;
+    }
+
+    /**
+     * Whether a binding's value is the marker of its temporal dead zone: declared, not yet initialized.
+     *
+     * @param value
+     *            the value
+     * @return true for the marker
+     */
+    public static boolean isUninitializedMarker(JSValue value) {
+        return value == UNINITIALIZED_MARKER;
+    }
+
+    /**
+     * Resolve a local variable's declared name from the running function's bytecode.
+     *
+     * @param frame
+     *            the active stack frame
+     * @param localIndex
+     *            the local slot index
+     * @return the declared name, or {@code null} when it is unavailable
+     */
+    static String localVariableName(StackFrame frame, int localIndex) {
+        if (frame == null || localIndex < 0) {
+            return null;
+        }
+        JSFunction function = frame.getFunction();
+        if (!(function instanceof JSBytecodeFunction bytecodeFunction)) {
+            return null;
+        }
+        String[] names = bytecodeFunction.getBytecode().getLocalVarNames();
+        return names != null && localIndex < names.length ? names[localIndex] : null;
+    }
+
+    /**
+     * Read an own data property as a string without invoking any accessor or Proxy trap.
+     * <p>
+     * {@code getOwnPropertyDescriptor} is virtual, and {@link JSProxy} overrides it with the
+     * {@code getOwnPropertyDescriptor} trap, so reading through it would re-enter guest code for a thrown Proxy —
+     * during exception unwinding, which is exactly what this path exists to avoid.
+     * {@code getOwnDataPropertyForDiagnostics} is {@code final} and reads physical storage only.
+     *
+     * @param object
+     *            the object to read from
+     * @param key
+     *            the property key
+     * @return the property rendered as a string, or {@code null} when it is absent, is an accessor, or belongs to a
+     *         Proxy
+     */
+    private static String ownDataPropertyAsString(JSObject object, JSPropertyKey key) {
+        JSValue value = object.getOwnDataPropertyForDiagnostics(key);
+        if (value instanceof JSString stringValue) {
+            return stringValue.value();
+        }
+        if (JSTypeChecking.isUndefinedOrMissing(value)) {
+            return null;
+        }
+        return value.toString();
+    }
+
+    private static JSObject resolveConstructorPrototype(JSContext realm, JSFunction function, JSObject newTarget) {
+        return realm.getPrototypeFromConstructor(newTarget, realm.getIntrinsicDefaultPrototypeName(function));
+    }
+
+    private static JSString symbolName(JSSymbol symbol) {
+        String description = symbol == null ? null : symbol.getDescription();
+        if (symbol != null && symbol.isPrivateName()) {
+            return new JSString(description);
+        }
+        if (description == null) {
+            return JSString.EMPTY;
+        }
+        return new JSString("[" + description + "]");
+    }
+    record NumericPair(JSValue left, JSValue right, boolean bigInt) {
+    }
+
+    enum PendingExceptionAction {
+        CONTINUE,
+        NONE,
+        RETURN
+    }
+
+    /** Replacement activation prepared by a tail-call opcode. */
+    record TailCallRequest(JSBytecodeFunction function, JSValue receiver, JSValue[] args, int argCount) {
     }
 }

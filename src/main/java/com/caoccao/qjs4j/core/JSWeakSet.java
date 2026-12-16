@@ -16,72 +16,22 @@
 
 package com.caoccao.qjs4j.core;
 
-import java.util.Collections;
-import java.util.Set;
-import java.util.WeakHashMap;
+import com.caoccao.qjs4j.core.collection.CollectionInitializer;
+import com.caoccao.qjs4j.core.collection.JSWeakCollection;
+import com.caoccao.qjs4j.exceptions.JSTypeErrorException;
 
 /**
- * Represents a JavaScript WeakSet object.
- * Values must be objects and are weakly referenced.
- * WeakSets are not enumerable.
+ * A JavaScript WeakSet. A collectible member holds its membership in a weak entry table. The set holds its own
+ * memberships for well-known symbols, as in {@link JSWeakMap}.
  */
-public final class JSWeakSet extends JSObject {
+public final class JSWeakSet extends JSWeakCollection {
     public static final String NAME = "WeakSet";
-    // Use WeakHashMap with dummy values to implement WeakSet
-    // Keys are compared by identity (reference equality)
-    private final Set<JSObject> data;
 
     /**
      * Create an empty WeakSet.
      */
-    public JSWeakSet() {
-        super();
-        // WeakHashMap's keySet backed by weak references
-        this.data = Collections.newSetFromMap(new WeakHashMap<>());
-    }
-
-    public static JSObject create(JSContext context, JSValue... args) {
-        // Create WeakSet object
-        JSWeakSet weakSetObj = new JSWeakSet();
-        // If an iterable is provided, populate the weakset
-        if (args.length > 0 && !(args[0] instanceof JSUndefined) && !(args[0] instanceof JSNull)) {
-            JSValue iterableArg = args[0];
-            // Handle array directly for efficiency
-            if (iterableArg instanceof JSArray arr) {
-                for (long i = 0; i < arr.getLength(); i++) {
-                    JSValue value = arr.get((int) i);
-                    // WeakSet requires object values
-                    if (!(value instanceof JSObject)) {
-                        return context.throwTypeError("WeakSet value must be an object");
-                    }
-                    weakSetObj.weakSetAdd((JSObject) value);
-                }
-            } else if (iterableArg instanceof JSObject) {
-                // Try to get iterator
-                JSValue iterator = JSIteratorHelper.getIterator(context, iterableArg);
-                if (iterator instanceof JSIterator iter) {
-                    // Iterate and populate
-                    while (true) {
-                        JSObject nextResult = iter.next();
-                        if (nextResult == null) {
-                            break;
-                        }
-                        JSValue done = nextResult.get("done");
-                        if (done == JSBoolean.TRUE) {
-                            break;
-                        }
-                        JSValue value = nextResult.get("value");
-                        // WeakSet requires object values
-                        if (!(value instanceof JSObject)) {
-                            return context.throwTypeError("WeakSet value must be an object");
-                        }
-                        weakSetObj.weakSetAdd((JSObject) value);
-                    }
-                }
-            }
-        }
-        context.transferPrototype(weakSetObj, NAME);
-        return weakSetObj;
+    public JSWeakSet(JSContext context) {
+        super(context);
     }
 
     @Override
@@ -91,23 +41,55 @@ public final class JSWeakSet extends JSObject {
 
     /**
      * Add a value to the WeakSet.
-     * Value must be an object.
+     * <p>
+     * The value must be an object or an <em>unregistered</em> symbol, exactly as {@code WeakSet.prototype.add} requires
+     * — see {@link #isWeakSetValue(JSValue)}.
+     *
+     * @param value
+     *            the member to add
+     * @throws JSTypeErrorException
+     *             when the value cannot be held weakly
      */
-    public void weakSetAdd(JSObject value) {
-        data.add(value);
+    public void weakSetAdd(JSValue value) {
+        if (!putEntry(value, PRESENT)) {
+            throw new JSTypeErrorException("Invalid WeakSet value type");
+        }
     }
 
     /**
      * Delete a value from the WeakSet.
      */
-    public boolean weakSetDelete(JSObject value) {
-        return data.remove(value);
+    public boolean weakSetDelete(JSValue value) {
+        return deleteEntry(value);
     }
 
     /**
      * Check if the WeakSet has a value.
      */
-    public boolean weakSetHas(JSObject value) {
-        return data.contains(value);
+    public boolean weakSetHas(JSValue value) {
+        return getEntry(value) != null;
+    }
+
+    public static JSObject create(JSContext context, JSValue... args) {
+        JSWeakSet weakSetObj = context.createJSWeakSet();
+        CollectionInitializer.initializePrototypeFromNewTarget(context, weakSetObj, NAME);
+        if (context.hasPendingException()) {
+            return CollectionInitializer.returnAbruptResult(context, weakSetObj);
+        }
+        return CollectionInitializer.initializeFromIterable(context, weakSetObj, args, false);
+    }
+
+    /**
+     * Whether a value may be held weakly as a member.
+     * <p>
+     * Objects and unregistered symbols can, per ES2024 CanBeHeldWeakly. A symbol from {@code Symbol.for} cannot: the
+     * global registry keeps it alive for the realm's lifetime, so a membership keyed on one could never be collected.
+     *
+     * @param value
+     *            the candidate member
+     * @return true when the value can be held weakly
+     */
+    public static boolean isWeakSetValue(JSValue value) {
+        return JSTypeChecking.canBeHeldWeakly(value);
     }
 }

@@ -4,284 +4,306 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-qjs4j is a **native Java implementation of QuickJS** - a complete reimplementation of the QuickJS JavaScript engine in pure Java (JDK 17+, zero external dependencies). This is NOT a wrapper or binding to C code, but a faithful translation of the QuickJS C implementation into Java.
+qjs4j is a **native Java implementation of QuickJS** — a complete reimplementation of the QuickJS JavaScript engine in pure Java (JDK 17+, zero runtime dependencies). This is NOT a wrapper or binding to C code, but a faithful translation of the QuickJS C implementation into Java.
 
 The project implements ES2024 features with full QuickJS specification compliance, including modern JavaScript features like async/await, for-of/for-await-of loops, promises, modules, generators, proxies, and typed arrays.
 
 ## Common Commands
 
+### Required After Every Change
+
+Always run `./gradlew spotlessApply` after making changes, before final validation and before reporting the work complete. If you make further edits, run it again. Then run `./gradlew spotlessCheck` and the checks appropriate to the change. On Windows, use `./gradlew.bat` instead of `./gradlew`. This Gradle project uses the task names `spotlessApply` and `spotlessCheck` (the equivalents of Maven's `spotless:apply` and `spotless:check`).
+
 ### Build & Test
 ```bash
-# Build the project
-./gradlew build
-
-# Run all tests
-./gradlew test
-
-# Clean build artifacts
-./gradlew clean
-
-# Compile Java source only
-./gradlew compileJava
-
-# Compile test source
-./gradlew compileTestJava
-
-# Run tests after clean
-./gradlew clean test
+./gradlew build                   # Build
+./gradlew test                    # All tests (excludes @Tag("performance"))
+./gradlew clean test              # Clean + test
+./gradlew compileJava             # Compile only (fast check)
+./gradlew compileTestJava         # Compile tests
+./gradlew spotlessApply           # Format Java with Eclipse JDT and sort members
+./gradlew spotlessCheck           # Verify Java formatting (also part of build/check)
 ```
 
 ### Running a Single Test
 ```bash
-# Run a specific test class
-./gradlew test --tests "com.caoccao.qjs4j.core.JSContextTest"
-
-# Run a specific test method
-./gradlew test --tests "com.caoccao.qjs4j.core.JSContextTest.testEvalSimpleExpression"
-
-# Run tests matching a pattern
-./gradlew test --tests "*AsyncTest"
+./gradlew test --tests "com.caoccao.qjs4j.core.JSContextLifecycleTest"                 # Specific class
+./gradlew test --tests "com.caoccao.qjs4j.core.JSContextLifecycleTest.testCloseIsIdempotent"  # Specific method
+./gradlew test --tests "*AsyncTest"                                            # Pattern match
 ```
 
-### Code Quality
+### Performance & Conformance Testing
 ```bash
-# Apply code formatting (if Spotless is configured)
-./gradlew spotlessApply
+./gradlew slowRegressionTest      # Slow functional regressions: @Tag("performance") minus @Tag("benchmark")
+./gradlew performanceTest         # The above *plus* the JMH benchmarks — every @Tag("performance") case
+./gradlew commonOperationsBenchmark  # QuickJS / qjs4j / V8 comparison published in docs/performance.md
+./gradlew test262Quick            # Quick Test262 subset
+./gradlew test262                 # Full Test262 suite (requires ../test262, -Xmx2g)
+./gradlew test262LongRunning      # RegExp / URI / staging-Date selection excluded from the quick subset
+./gradlew test262Language         # Language tests only
 ```
 
-### Other Useful Commands
-```bash
-# Generate Javadoc
-./gradlew javadoc
+`performance` covers two different kinds of case. `slowRegressionTest` is the correctness half —
+the end-to-end Octane v7 regression for issue 7 and the Temporal hot-path assertions, which pass or
+fail and are worth running anywhere. It is a standalone task: `check` and `build` do not run it.
+CI invokes it in a separate step after `build`, preventing overlap with coverage report generation.
+When requested in the same Gradle invocation, it must run after the unit tests and coverage tasks.
+It uses one test JVM without JaCoCo instrumentation to limit the memory used by the Octane workload.
+The other half is the JMH benchmarks, tagged `benchmark`, which report a number that only means
+something on a quiet machine: `performanceTest` runs both and takes about ninety seconds, almost
+all of it JMH.
 
-# Install to local Maven repository
-./gradlew publishToMavenLocal
+Every `test262*` task pins the two things a conformance count depends on, so the commands above
+mean the same thing on every machine:
 
-# View all available tasks
-./gradlew tasks --all
+- **Suite revision.** `test262-revision.txt` holds the revision `../test262` must be at. The runner
+  refuses to start against any other one; against a checkout whose revision it cannot read — an
+  export without its Git metadata, for instance — because a count for a suite nothing can identify
+  is not a count for the pinned suite; against a checkout at the pinned revision that has been
+  edited since, because discovery walks the working tree rather than the commit, so one untracked
+  `.js` file changes the total and one edited harness file changes thousands of outcomes; and
+  against no pin at all, so the one file that defines what reproducible means here cannot turn the
+  check off by going missing. Cleanliness is the one premise that asks `git` rather than reading a
+  file, and not being able to ask is refused like any other premise that cannot be established.
+  Pass `-Ptest262AllowAnyRevision=true` to run against upstream tip, an archive, or a checkout with
+  local edits, deliberately.
+- **Time zone.** The tasks run in `UTC`. The suite reads the host's zone, and the pinned harness
+  rejects the identifier `Etc/UTC` that many Linux hosts use — so without this the same code gave
+  different answers on different machines.
+
+Every run prints both before it discovers anything, so a pass count copied out of a log or a CI
+artifact carries its own provenance:
+
+```text
+Test262 revision: 5c8206929d81b2d3d727ca6aac56c18358c8d790 (pinned)
+Test262 time zone: UTC
 ```
 
 ## Architecture Overview
 
-### High-Level Design
-
-qjs4j follows the **QuickJS C implementation architecture** closely, translating C structures and algorithms into idiomatic Java. The codebase is organized into modular packages that mirror QuickJS's internal organization:
+### Package Structure
 
 ```
 com.caoccao.qjs4j/
-├── core/          - Runtime components (JSContext, JSRuntime, JSValue hierarchy)
-├── vm/            - Virtual machine (bytecode interpreter, stack management, opcodes)
-├── compiler/      - Frontend (parser, lexer, AST, bytecode compiler)
-├── builtins/      - JavaScript built-in objects and prototype methods
-├── types/         - Specialized types (JSModule, JSIterator, JSGenerator, etc.)
-├── memory/        - Memory management (atom table, garbage collection helpers)
-├── exceptions/    - Exception hierarchy
-├── regexp/        - Regular expression engine
-├── unicode/       - Unicode handling utilities
-└── utils/         - General utilities
+├── compilation/           ← Frontend pipeline
+│   ├── ast/               Records implementing sealed interfaces (Expression, Statement, etc.)
+│   ├── compiler/          Compiler (entry), BytecodeCompiler, CompilerContext, BytecodeEmitter
+│   ├── lexer/             Lexer, LexerTemplateScanner
+│   └── parser/            Parser, ParserContext, Expression*Parser, StatementParser
+├── core/                  ← Public Java API: runtimes, contexts, values, functions and property descriptors
+│   ├── runtime/           Built-in value allocation
+│   ├── global/            Built-in installation and global lexical bindings
+│   ├── realm/             Realm intrinsics
+│   ├── eval/              Evaluation and caller-binding overlays
+│   └── module/            Module loading, linking, and async evaluation
+├── vm/                    ← VirtualMachine, Opcode, StackFrame, CallStack
+├── builtins/              ← Constructor + Prototype pairs (ArrayConstructor/ArrayPrototype, etc.)
+├── exceptions/            ← JSCompilerException, JSSyntaxErrorException, JSTypeErrorException,
+│                            JSRangeErrorException, JSVirtualMachineException, JSErrorException
+├── regexp/                ← RegExp engine
+├── unicode/               ← Unicode data and normalization
+├── utils/                 ← ByteArrayAccess (bytecode operands), DtoaConverter, Float16, StringEscapes, …
+└── cli/                   ← QuickJSInterpreter (main class), REPL
 ```
+
+### Key File Paths
+
+| Component | Path |
+|-----------|------|
+| Compiler entry | `src/main/java/com/caoccao/qjs4j/compilation/compiler/Compiler.java` |
+| Lexer | `src/main/java/com/caoccao/qjs4j/compilation/lexer/Lexer.java` |
+| Parser | `src/main/java/com/caoccao/qjs4j/compilation/parser/Parser.java` |
+| BytecodeCompiler | `src/main/java/com/caoccao/qjs4j/compilation/compiler/BytecodeCompiler.java` |
+| BytecodeEmitter | `src/main/java/com/caoccao/qjs4j/compilation/compiler/BytecodeEmitter.java` |
+| VirtualMachine | `src/main/java/com/caoccao/qjs4j/vm/VirtualMachine.java` |
+| Opcode | `src/main/java/com/caoccao/qjs4j/vm/Opcode.java` |
+| JSContext | `src/main/java/com/caoccao/qjs4j/core/JSContext.java` |
+| JSRuntime | `src/main/java/com/caoccao/qjs4j/core/JSRuntime.java` |
+| JSGlobalObject | `src/main/java/com/caoccao/qjs4j/core/JSGlobalObject.java` |
 
 ### Core Architecture Principles
 
-1. **QuickJS Fidelity**: The implementation closely follows QuickJS's design decisions, including:
-   - Shape-based optimization with hidden classes for property access
-   - Bytecode instruction set matching QuickJS opcodes (with renumbering)
-   - Stack-based virtual machine architecture
-   - Atom table for string interning
-   - Microtask queue for promise resolution
+1. **QuickJS Fidelity**: Follows QuickJS's design decisions closely — the bytecode instruction set with QuickJS's opcode numbers, a stack-based VM with switch dispatch, shapes shared by objects built the same way, and a microtask queue for promises. Unlike QuickJS, property keys are not interned.
 
-2. **Pure Java**: Zero native dependencies. All JavaScript semantics are implemented in Java, including:
-   - IEEE 754 floating-point arithmetic (including Float16Array)
-   - BigInt arbitrary-precision integers
-   - Proper SameValueZero equality for Map/Set
-   - Complete iterator and async iterator protocols
+2. **Pure Java**: Zero native dependencies. All JavaScript semantics implemented in Java: IEEE 754 arithmetic, BigInt, SameValueZero equality, complete iterator/async iterator protocols.
 
-3. **Modern JavaScript**: Full ES2015-ES2024 support including:
-   - Async/await with dedicated RETURN_ASYNC opcode
-   - for-of and for-await-of loops
-   - ES6 modules with dynamic import()
-   - Promises with microtask queue
-   - Generators and async generators
-   - Proxy and Reflect
-   - Typed arrays (including qjs4j-exclusive Float16Array)
+3. **Modern JavaScript**: Full ES2015-ES2024 support — async/await, for-of/for-await-of, ES6 modules with dynamic import(), generators, Proxy/Reflect, typed arrays.
 
 ### Key Components
 
 #### JSContext & JSRuntime
-- **JSRuntime**: Shared runtime environment (atom table, module cache, job queue)
+- **JSRuntime**: Shared runtime environment (global symbol registry, module cache, job queue)
 - **JSContext**: Independent execution context with its own global object, call stack, and exception state
 - Multiple contexts can share a runtime (isolated globals, shared resources)
 - Implements AutoCloseable for proper resource cleanup
 
+`JSContext` itself holds only realm identity — runtime, global object, call stack, `this`,
+`new.target`, pending exception, strict mode, lifecycle, microtask entry points — and delegates
+other responsibilities to collaborators in the corresponding core packages. The `context.createJSXxx(...)`,
+`context.throwXxx(...)` and `context.eval(...)` entry points delegate to those collaborators.
+Buffer factories and view lengths/offsets use `long`; see `docs/migration/LARGE_BUFFERS.md`
+for the Java API migration from contiguous `ByteBuffer` storage.
+
+| Collaborator | Owns |
+|---|---|
+| `JSValueFactory` | the ~60 `createJSXxx` allocators, with prototypes attached |
+| `JSErrorReporter` | the `throwXxx` family and stack-trace capture (QuickJS `JS_ThrowError2`) |
+| `RealmIntrinsics` | cached/hidden prototypes, iterator prototypes, `%ThrowTypeError%`, `getPrototypeFromConstructor`, `getFunctionRealm` |
+| `GlobalLexicalScope` | global `let`/`const` bindings and the declaration tables (QuickJS `global_var_obj`) |
+| `EvalOverlayManager` | temporary caller-binding overlays for direct eval; module imports use JSModuleEnvironment |
+| `RegExpLegacyStatics` | `RegExp.input` / `.lastMatch` / `.$1`–`.$9` |
+| `EvalRunner` | the eval pipeline (QuickJS `JS_EvalInternal`); `EvalActivation` runs it phase by phase |
+| `ModuleSourceTransformer` | the textual module rewrite, all `MODULE_*` patterns, identifier/string decoding |
+| `ModuleLinker` | the link-before-evaluate pass, ResolveExport, import/export token readers |
+| `ModuleLoader` | module cache, specifier resolution, JSON/text/bytes payloads, async evaluation ordering |
+| `ImportBindingInstaller` | installing import bindings and namespace exports where running code sees them |
+
+Collaborators hold a `JSContext` reference and are built in dependency order in the constructor;
+where two of them need each other (the transformer and linker call back into the loader), they use the context to reach the loader after construction.
+
 #### Virtual Machine (vm/)
-- **VirtualMachine**: Stack-based bytecode interpreter
-- **Opcode**: Enumeration of all bytecode instructions (130+ opcodes)
-- **StackFrame**: Call stack frame with locals, arguments, and return address
+- **VirtualMachine**: Runs a bytecode function's activation (`execute`), with the generator, tail-call and exception bookkeeping around it
+- **Interpreter**: The dispatch loop — a `switch` on the instruction byte that runs the opcodes most code executes inline on local `pc`/`sp`/stack state, and hands every other opcode, or an operand an inline case leaves alone, to the opcode's handler. `OpcodeCodes` holds the opcode codes the `switch` uses
+- **Opcode**: Enumeration of the bytecode instruction set; each constant's handler implements the opcode in full
+- **StackFrame**: Call frame and activation state in one object (QuickJS `JSStackFrame`): locals, arguments, captures, program counter and operand stack depth
 - **CallStack**: Value stack for operand manipulation
+- **Bytecode** holds the encoded instructions and operand pools. **BytecodeMetadata** describes local slots, source positions, call names and direct eval scopes.
+- **BytecodeAnalysis** scans instructions and nested captures for direct eval and closure variable usage.
+- **FunctionTemplate** shares the bytecode, analysis, creation scope and **FunctionCaches** across closures. Independent functions can execute the same bytecode with separate name caches and stack markers.
+- Critical opcodes: `RETURN_ASYNC` (async return), `FOR_OF_START/NEXT` (sync iteration), `FOR_AWAIT_OF_START/NEXT` (async iteration), `CALL`, `NEW`, `GET_FIELD`, `SET_FIELD`
 
-The VM executes bytecode in a loop, dispatching on opcode type. Critical opcodes include:
-- `RETURN_ASYNC` (126): Dedicated return for async functions
-- `FOR_OF_START/NEXT` (129-130): Sync iteration
-- `FOR_AWAIT_OF_START/NEXT` (127-128): Async iteration
-- `CALL`, `NEW`, `GET_FIELD`, `SET_FIELD`: Object operations
+#### Shapes and inline caches (core/)
+- **JSShape**: An object's property keys and attributes; values live in the object. Shapes are shared through a per-realm transition tree (`JSContext.getRootShape()`), and an object moves to a shape of its own when it deletes or reconfigures a property or grows large. An owned shape's `getVersion()` advances on each change
+- **JSPropertyCache**: Cache of a named property read, assignment or object literal definition, shared by the instructions of a code that use the name, keyed by receiver shape and the prototypes' shapes; it holds the prototypes weakly, and backs off rather than giving up after misses. Only the realm that first records into a cache records into it
+- **GlobalVariableCache**: Cache of a global name, shared by the instructions of a code that name it: a global lexical binding's slot, or a global object property's offset. Only the realm that first records into a cache records into it
 
-#### Compiler (compiler/)
+#### Compiler (compilation/)
 - **Parser**: Recursive descent parser producing AST
 - **Lexer**: Tokenizer for JavaScript source
 - **BytecodeCompiler**: AST → bytecode transformation
 - **BytecodeEmitter**: Bytecode generation and jump patching
-
-The compiler tracks context (async function, strict mode, loop depth) to emit appropriate opcodes.
+- Compiler tracks context (async function, strict mode, loop depth) to emit appropriate opcodes
+- Delegate pattern splits logic: `ExpressionCompiler`, `StatementCompiler`, `FunctionCompiler`, `ClassExpressionCompiler`, `PatternCompiler`, etc.
 
 #### Built-ins (builtins/)
-Each built-in object (Array, Object, String, etc.) has:
-- Constructor class (e.g., `ArrayConstructor`)
-- Prototype class (e.g., `ArrayPrototype`) with all prototype methods
-- Follows ES2024 specification for method behavior
+Each built-in object has a Constructor + Prototype pair (e.g., `ArrayConstructor`/`ArrayPrototype`), following ES2024 specification.
 
 #### Type System
-- **JSValue**: Base class for all JavaScript values (sealed hierarchy)
-  - **JSPrimitive**: null, undefined, boolean, number, string, symbol, bigint
-  - **JSObject**: Objects, arrays, functions, typed arrays, etc.
-- **JSFunction**: Abstract base for functions
-  - **JSBytecodeFunction**: Compiled bytecode functions
-  - **JSNativeFunction**: Java method bindings
-  - **JSAsyncFunction**: Async functions (return promises)
+- **JSValue**: Abstract sealed class with eight subclasses, one per language type — `JSUndefined`, `JSNull`, `JSBoolean`, `JSNumber`, `JSString`, `JSSymbol`, `JSBigInt` and `JSObject` (objects, arrays, functions, typed arrays). It and `JSStackValue`, the operand-stack root, are classes rather than interfaces: from JDK 21 on, C2 does not trust a declared interface type, so storing into an interface-typed value array costs a speculative type check that deoptimizes the interpreter loop
+- **JSFunction**: Abstract sealed subclass of `JSObject` — `JSBytecodeFunction` (compiled code, including async functions and generators), `JSNativeFunction` (Java bindings), `JSBoundFunction`
 
-### Async/Await Implementation
-
-qjs4j implements async/await following the QuickJS model:
-
-1. **Async functions** are compiled with `isInAsyncFunction` flag set
-2. Return statements emit `RETURN_ASYNC` opcode instead of `RETURN`
-3. `JSBytecodeFunction.call()` wraps return values in promises
-4. Microtask queue (`JSMicrotaskQueue`) processes promise reactions
-5. `context.processMicrotasks()` must be called to settle promises
-
-**for-await-of loops**:
-- Parser detects `for await (... of ...)` syntax
-- Compiler emits `FOR_AWAIT_OF_START` to get async iterator
-- `FOR_AWAIT_OF_NEXT` calls iterator.next() and returns promise
-- Result object `{value, done}` is extracted with `GET_FIELD` opcodes
-- Loop continues until `done === true`
-
-### Module System
-
-ES6 modules are fully supported:
-- **JSModule**: Module record with state machine (unlinked → linking → linked → evaluating → evaluated)
-- **Module loader**: File-based resolution with caching
-- **import/export**: Named, default, namespace imports/exports
-- **dynamic import()**: Returns promise resolving to module namespace
-
-Module URLs are used for identity. Circular dependencies are handled through caching.
-
-### Shape-Based Optimization
-
-Following QuickJS, qjs4j uses "shapes" (hidden classes) for property access:
-- Each object has a shape ID
-- Shape transitions on property addition
-- Inline caching for repeated property access (planned optimization)
-
-### Memory Management
-
-- **Atom Table**: String interning for property names and identifiers
-- **WeakMap/WeakSet**: Use Java `WeakReference` and `WeakHashMap`
-- **Garbage Collection**: Relies on Java GC (no manual reference counting needed)
+#### Exception Hierarchy
+```
+RuntimeException
+├── JSException              (wraps JS error values thrown from eval)
+├── JSErrorException         (base for spec-defined JS errors)
+│   ├── JSSyntaxErrorException
+│   ├── JSTypeErrorException
+│   └── JSRangeErrorException
+├── JSCompilerException      (compilation/parse errors)
+└── JSVirtualMachineException (VM execution errors)
+```
 
 ## Testing Guidelines
 
-### Test Organization
-Tests are organized by component:
-- `com.caoccao.qjs4j.core.*Test` - Core runtime tests
-- `com.caoccao.qjs4j.builtins.*Test` - Built-in object tests
-- `com.caoccao.qjs4j.vm.*Test` - VM and bytecode tests
-- `com.caoccao.qjs4j.compiler.*Test` - Parser/compiler tests
+Keep each JavaScript test case as a complete script in a Java string literal, text block, or `.js` fixture so a reviewer can copy it into Node.js and run it. Pass the full script to evaluation and assertion helpers. Do not extract repeated JavaScript into Java helpers, shared fragments, or formatting templates, even when `jscpd` reports duplication.
 
-### Test Utilities
-- **BaseTest**: Base class with common test setup (extends JUnit 5)
-- All tests use JUnit 5 (`@Test`, `@BeforeEach`, `@AfterEach`)
-- AssertJ for fluent assertions
-- JSON-unit-assertj for JSON comparison
+Group scripts that use the same assertion in an ordinary `@Test`. For example, `assertStringWithJavet("'a'.toUpperCase()", "'ABC'.toLowerCase()")` checks each script independently. Use the matching varargs assertion for other result types. Avoid `@ValueSource(strings = ...)` for these cases.
 
-### Testing JavaScript Code
-Common pattern for testing JavaScript evaluation:
+### Test Stack
+JDK 17+. JUnit 6 (6.0.1) + AssertJ + Javet (V8 parity comparison) + JSON-unit-assertj.
+
+### Test Base Classes
+
+**`BaseJavetTest`** (preferred) — runs code in both V8/Javet and qjs4j, auto-tests strict mode:
 ```java
-try (JSContext context = new JSContext(new JSRuntime())) {
+public class MyFeatureTest extends BaseJavetTest {
+    @Test void testFeature() {
+        assertStringWithJavet("'hello'.toUpperCase()");
+    }
+}
+```
+Methods: `assertStringWithJavet()`, `assertIntegerWithJavet()`, `assertBooleanWithJavet()`, `assertDoubleWithJavet()`, `assertErrorWithJavet()`, `assertUndefinedWithJavet()`, `assertObjectWithJavet()`, `assertBigIntegerWithJavet()`, `assertLongWithJavet()`. Set `moduleMode = true` for ES module tests.
+
+**`BaseTest`** — for internal assertions not needing V8 parity:
+```java
+try (JSRuntime runtime = new JSRuntime(); JSContext context = runtime.createContext()) {
     JSValue result = context.eval("2 + 2");
-    assertThat(result).isInstanceOf(JSNumber.class);
-    assertThat(((JSNumber) result).getValue()).isEqualTo(4.0);
+    assertThat(result.toString()).isEqualTo("4");
 }
 ```
+Provides `assertError()`, `assertSyntaxError()`, `assertTypeError()`, `awaitPromise()`.
 
-For async code, always call `context.processMicrotasks()`:
-```java
-try (JSContext context = new JSContext(new JSRuntime())) {
-    JSValue promise = context.eval("Promise.resolve(42)");
-    context.processMicrotasks();  // Settle the promise
-    // Assert on promise state
-}
-```
+For async code, always call `context.processMicrotasks()` to settle promises.
+
+### Test Organization
+| Area | Location |
+|------|----------|
+| Compiler/AST | `src/test/java/com/caoccao/qjs4j/compilation/ast/` |
+| Lexer | `src/test/java/com/caoccao/qjs4j/compilation/lexer/` |
+| Built-ins | `src/test/java/com/caoccao/qjs4j/builtins/` |
+| Core/runtime | `src/test/java/com/caoccao/qjs4j/core/` |
+| VM/opcodes | `src/test/java/com/caoccao/qjs4j/vm/` |
+| RegExp | `src/test/java/com/caoccao/qjs4j/regexp/` |
+| Test262 | `src/test/java/com/caoccao/qjs4j/test262/` |
 
 ## Migration from QuickJS C
 
+### Reference material
+
+- QuickJS reference source: `../quickjs` (especially `quickjs.c` and `quickjs-opcode.h`).
+- Test262 conformance suite: `../test262`.
+- Migration work is tracked in `docs/migration/` (`TODO.md`, `FEATURES.md`, `MIGRATION_STATUS.md`).
+- Goal: preserve QuickJS semantics while staying consistent with existing qjs4j architecture.
+
+### Core rule: follow QuickJS
+
+1. Confirm behavior from QuickJS source.
+2. Validate with `../quickjs/qjs` or `../quickjs/qjs -m` when useful.
+3. Port semantics, not just syntax.
+4. If qjs4j diverges from QuickJS, prefer fixing qjs4j.
+5. Do not introduce new opcodes unless explicitly required; use the existing set in `Opcode`.
+
+### Translation notes
+
 When porting QuickJS C code to Java:
 
-1. **Opcode Mapping**: QuickJS opcode numbers differ from qjs4j. Use semantic matching, not numeric matching.
-   - Example: QuickJS `OP_return_async` (116) → qjs4j `RETURN_ASYNC` (126)
-
-2. **Stack Signatures**: Preserve the stack effect `(nargs, npop, npush)` from QuickJS
-   - Example: `RETURN_ASYNC(126, 1, 1, 0)` means 1 arg, pops 1, pushes 0
-
-3. **Type Conversion**: C pointers → Java references
-   - `JSValue*` → `JSValue` (reference type)
-   - `JSAtom` (int) → `String` or `Atom` object
-   - C unions → Java sealed classes / instanceof
-
-4. **Error Handling**: C return codes → Java exceptions
-   - QuickJS returns `-1` on error → throw `JSException` or `JSVirtualMachineException`
-   - QuickJS sets `JS_ThrowXxx()` → set `pendingException` in context
-
-5. **Memory Management**: C manual memory → Java GC
-   - `JS_FreeValue()` → not needed (GC handles it)
-   - `JS_DupValue()` → not needed (references are automatically managed)
+1. **Opcode Mapping**: qjs4j opcodes have QuickJS's numbers (`quickjs-opcode.h`); `Opcode.java` defines the same 244, ten of them reserved and never emitted (see `docs/migration/opcode.md`).
+2. **Stack Signatures**: Preserve the stack effect `(nargs, npop, npush)` from QuickJS.
+3. **Type Conversion**: `JSValue*` → `JSValue`, `JSAtom` (int) → `JSPropertyKey` for property keys, `String` elsewhere, C unions → sealed classes / `instanceof`.
+4. **Error Handling**: C return codes (`-1`) → throw `JSException` or `JSVirtualMachineException`. QuickJS `JS_ThrowXxx()` → set `pendingException` in context.
+5. **Memory Management**: Java GC replaces manual memory. `JS_FreeValue()`/`JS_DupValue()` not needed.
 
 ## Important Implementation Details
 
-### Primitive Auto-Boxing
-JavaScript primitives (strings, numbers) are not `JSObject` instances but need to support methods like `"abc".length` or string iteration. The VM auto-boxes primitives when accessing properties or iterating:
-```java
-// In handleForOfStart() - auto-box primitives to access Symbol.iterator
-if (iterable instanceof JSObject obj) {
-    iterableObj = obj;
-} else {
-    iterableObj = toObject(iterable);  // Box primitive
-}
-```
-
-### Strict Mode Tracking
-Each function has a `strict` flag. The compiler sets this based on `"use strict"` directives. The VM saves/restores strict mode when entering/exiting functions.
-
-### Exception Propagation
-Exceptions are stored in `context.pendingException` and checked after each opcode. When caught, the VM clears the exception and jumps to the catch handler.
-
-### Microtask Queue Re-entrancy
-The microtask queue prevents infinite loops by tracking re-entrancy depth. `processMicrotasks()` drains the queue but prevents recursive queueing from running indefinitely.
+- **Primitive receivers**: a named property read on a primitive starts at the realm's intrinsic prototype (`%String.prototype%`, …) with the primitive itself as the receiver, so no wrapper is allocated; other operations that need an object box the primitive through `toObject()`.
+- **Strict Mode Tracking**: Each function has a `strict` flag set by the compiler; the VM saves/restores it on function entry/exit.
+- **Exception Propagation**: Exceptions stored in `context.pendingException`, checked after each opcode. Catch handlers clear the exception and jump.
+- **Microtask Queue**: `processMicrotasks()` drains the queue until it is empty. A nested call returns immediately and drains nothing — the outer drain still owns the queue (`isProcessing()` distinguishes the two). The host interrupt and execution deadline are polled during the drain so a microtask that re-enqueues itself cannot loop forever. A failure escaping a microtask is recorded via `JSContext.recordMicrotaskFailure`.
 
 ## Code Style
 
-- **Java 17+ features**: Use records, sealed classes, pattern matching where appropriate
-- **Naming**: Follow Java conventions (camelCase for methods, PascalCase for classes)
-- **QuickJS alignment**: When in doubt, follow QuickJS's approach (check quickjs.c for reference)
-- **Null safety**: Use explicit null checks, avoid returning null (return JSUndefined.INSTANCE or throw)
-- **Immutability**: Prefer immutable data structures where possible (e.g., AST nodes are immutable)
+- **License header**: Apache 2.0 (`Copyright (c) 2025-2026. caoccao.com Sam Cao`) on `src/main/` files.
+- **Java 17+ features**: Use records, sealed classes, pattern matching where appropriate.
+- **4-space indentation**, no tabs. Prefer `final` classes where the project does.
+- **Spotless**: Always follow the required formatting and validation steps above after making changes. Eclipse JDT uses `config/eclipse-java-formatter.properties` and sorts members as `SF,SI,F,I,C,M,SM,T`, including fields. Eclipse requires the initializer category `I`; omitting it makes the formatter silently revert to its default order. Keep dependent field initialization in constructors or static initialization blocks so sorting declarations cannot change initialization behavior.
+- **Enum documentation**: Attach descriptions to constants with Javadoc rather than trailing line comments. JDT member sorting can leave trailing comments behind when it moves enum constants.
+- **AST nodes**: Final classes extending the sealed abstract bases (`Expression`, `Statement`, …), each with a `SourceLocation` — see `Identifier.java`, `ForOfStatement.java`.
+- **QuickJS alignment**: When in doubt, follow QuickJS's approach (check `quickjs.c`).
+- **Null safety**: Use explicit null checks, avoid returning null (return `JSUndefined.INSTANCE` or throw).
+- **Stack shapes**: Document `Stack: ...` in compiler/VM code.
+- **Comments describe the code as it is.** Say what the code guarantees and why the non-obvious alternative is wrong; put the account of how it used to be wrong in the commit message, where `git blame` finds it.
+- **Failure convention for native functions**: signal a script error by returning `context.throwXxx(...)` (it sets the pending exception and returns the error value); callers check `context.hasPendingException()`. Throw `JSException` only where the call stack has no other way out, and never turn a non-JavaScript exception into a script error (see `JSContext.takeRejectionReason`).
 
 ## Documentation References
 
-For detailed feature status and implementation notes:
-- **docs/migration/FEATURES.md**: Complete list of implemented JavaScript features
-- **docs/migration/ASYNC_AWAIT_ENHANCEMENTS.md**: Async/await and iteration implementation details
-- **docs/migration/MIGRATION_STATUS.md**: Overall migration progress from QuickJS C
+- `docs/migration/TODO.md` — Pending work items
+- `docs/migration/FEATURES.md` — Complete feature matrix
+- `docs/migration/MIGRATION_STATUS.md` — Overall migration progress
+- `docs/migration/OPCODE_IMPLEMENTATION_STATUS.md` — Bytecode instruction coverage
+- `docs/migration/TEST262_PLAN.md` — Test262 runner design (a plan, not results). Conformance
+  results are not checked in; run `./gradlew test262` or see the CI `test262-quick-log` artifact.
 
 ## Main Entry Point
 
-The CLI interpreter is at `com.caoccao.qjs4j.cli.QuickJSInterpreter` (configured in build.gradle.kts as mainClass).
+`com.caoccao.qjs4j.cli.QuickJSInterpreter` (configured as mainClass in `build.gradle.kts`).

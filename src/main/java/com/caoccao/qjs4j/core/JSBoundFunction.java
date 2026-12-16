@@ -20,58 +20,75 @@ package com.caoccao.qjs4j.core;
  * Represents a bound JavaScript function (created via Function.prototype.bind).
  */
 public final class JSBoundFunction extends JSFunction {
+    public static final String NAME = JSFunction.NAME;
     private final JSValue[] boundArgs;
     private final JSValue boundThis;
+    private final double computedLength;
+    private final String computedName;
     private final JSFunction target;
 
-    public JSBoundFunction(JSFunction target, JSValue boundThis, JSValue[] boundArgs) {
-        super(); // Initialize as JSObject
+    public JSBoundFunction(JSContext context, JSFunction target, JSValue boundThis, JSValue[] boundArgs) {
+        this(context, target, boundThis, boundArgs,
+                Math.max(0, target.getLength() - (boundArgs != null ? boundArgs.length : 0)),
+                "bound " + (target.getName() != null ? target.getName() : ""));
+    }
+
+    public JSBoundFunction(JSContext context, JSFunction target, JSValue boundThis, JSValue[] boundArgs,
+            double computedLength, String computedName) {
+        super(context); // Initialize as JSObject
         this.target = target;
         this.boundThis = boundThis;
-        this.boundArgs = boundArgs;
+        this.boundArgs = boundArgs != null ? boundArgs.clone() : JSValue.NO_ARGS;
+        this.computedLength = computedLength;
+        this.computedName = computedName != null ? computedName : "bound ";
 
-        // Set up function properties on the object
-        // Per ECMAScript spec, bound functions have "name" and "length" properties
-        // with attributes: { [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true }
-        // Following QuickJS implementation: use defineProperty with only configurable=true
-        this.defineProperty(
-                PropertyKey.fromString("name"),
-                PropertyDescriptor.dataDescriptor(
-                        new JSString(getName()),
-                        false, // writable
-                        false, // enumerable
-                        true   // configurable
-                )
-        );
+        // Length can be Infinity or a large double, use JSNumber for full range
+        JSNumber lengthValue;
+        if (Double.isInfinite(this.computedLength) || this.computedLength > Integer.MAX_VALUE) {
+            lengthValue = JSNumber.of(this.computedLength);
+        } else {
+            lengthValue = JSNumber.of((int) this.computedLength);
+        }
+        initializeNameAndLength(this.computedName, lengthValue);
+    }
 
-        this.defineProperty(
-                PropertyKey.fromString("length"),
-                PropertyDescriptor.dataDescriptor(
-                        new JSNumber(getLength()),
-                        false, // writable
-                        false, // enumerable
-                        true   // configurable
-                )
-        );
+    public JSBoundFunction(JSFunction target, JSValue boundThis, JSValue[] boundArgs) {
+        this(target.getContext(), target, boundThis, boundArgs);
+    }
+
+    public JSBoundFunction(JSFunction target, JSValue boundThis, JSValue[] boundArgs, double computedLength,
+            String computedName) {
+        this(target.getContext(), target, boundThis, boundArgs, computedLength, computedName);
     }
 
     @Override
-    public JSValue call(JSContext context, JSValue thisArg, JSValue[] args) {
+    public JSValue call(JSContext context, JSValue thisArg, JSValue... args) {
         // Merge bound args with call args
-        JSValue[] mergedArgs = new JSValue[boundArgs.length + args.length];
-        System.arraycopy(boundArgs, 0, mergedArgs, 0, boundArgs.length);
-        System.arraycopy(args, 0, mergedArgs, boundArgs.length, args.length);
-        return target.call(context, boundThis, mergedArgs);
+        return target.call(context, boundThis, prependBoundArgs(args));
     }
 
     @Override
     public int getLength() {
-        return Math.max(0, target.getLength() - boundArgs.length);
+        if (Double.isInfinite(computedLength) || computedLength > Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        return (int) computedLength;
     }
 
     @Override
     public String getName() {
-        return "bound " + target.getName();
+        return computedName;
+    }
+
+    public JSFunction getTarget() {
+        return target;
+    }
+
+    public JSValue[] prependBoundArgs(JSValue[] args) {
+        JSValue[] mergedArgs = new JSValue[boundArgs.length + args.length];
+        System.arraycopy(boundArgs, 0, mergedArgs, 0, boundArgs.length);
+        System.arraycopy(args, 0, mergedArgs, boundArgs.length, args.length);
+        return mergedArgs;
     }
 
     @Override

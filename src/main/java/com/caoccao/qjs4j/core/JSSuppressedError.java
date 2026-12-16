@@ -16,118 +16,80 @@
 
 package com.caoccao.qjs4j.core;
 
+import com.caoccao.qjs4j.compilation.ast.SourceLocation;
+import com.caoccao.qjs4j.exceptions.JSErrorType;
+
 /**
- * Represents a JavaScript SuppressedError object.
- * SuppressedError is used when an error is suppressed in favor of another error,
- * typically in cleanup/dispose operations.
+ * Represents a JavaScript SuppressedError object. SuppressedError is used when an error is suppressed in favor of
+ * another error, typically in cleanup/dispose operations.
  */
 public final class JSSuppressedError extends JSError {
 
     public static final String NAME = "SuppressedError";
 
     /**
-     * Create a SuppressedError with default values.
-     */
-    public JSSuppressedError(JSContext context) {
-        this(context, JSUndefined.INSTANCE, JSUndefined.INSTANCE, "");
-    }
-
-    /**
      * Create a SuppressedError with a message.
      */
     public JSSuppressedError(JSContext context, String message) {
-        this(context, JSUndefined.INSTANCE, JSUndefined.INSTANCE, message);
+        this(context, message, null);
     }
 
-    /**
-     * Create a SuppressedError with error, suppressed error, and message.
-     *
-     * @param context    The JavaScript context
-     * @param error      The main (primary) error
-     * @param suppressed The error that was suppressed during cleanup/dispose
-     * @param message    Optional custom message
-     */
-    public JSSuppressedError(JSContext context, JSValue error, JSValue suppressed, String message) {
-        super(context, NAME, message);
-        set("error", error);
-        set("suppressed", suppressed);
-    }
-
-    public static JSObject create(JSContext context, JSValue... args) {
-        // SuppressedError has special constructor: new SuppressedError(error, suppressed, message)
-        JSValue error = args.length > 0 ? args[0] : JSUndefined.INSTANCE;
-        JSValue suppressed = args.length > 1 ? args[1] : JSUndefined.INSTANCE;
-        String message = "";
-        if (args.length > 2 && !(args[2] instanceof JSUndefined)) {
-            JSString messageStr = JSTypeConversions.toString(context, args[2]);
-            message = messageStr.value();
-        }
-        JSObject jsObject = new JSSuppressedError(context, error, suppressed, message);
-        context.transferPrototype(jsObject, NAME);
-        return jsObject;
-    }
-
-    public static JSObject createPrototype(JSContext context, JSValue... args) {
-        // Create Error prototype using the proper error class
-        JSError errorPrototype = new JSSuppressedError(context);
-
-        errorPrototype.set("toString", new JSNativeFunction("toString", 0, JSError::errorToString));
-
-        // SuppressedError(error, suppressed, message)
-        int length = 3;
-
-        // Create Error constructor as a function (following QuickJS pattern)
-        // QuickJS uses JS_NewCConstructor for error constructors
-        JSNativeFunction errorConstructor = new JSNativeFunction(
-                NAME,
-                length,
-                (childContext, thisObj, childArgs) -> {
-                    // The VM has already created thisObj with the correct prototype
-                    // We just need to initialize the error properties on thisObj
-                    if (!(thisObj instanceof JSObject obj)) {
-                        return JSUndefined.INSTANCE;
-                    }
-
-                    // Set name property
-                    obj.set("name", new JSString(NAME));
-
-                    // SuppressedError: new SuppressedError(error, suppressed, message)
-                    JSValue error = childArgs.length > 0 ? childArgs[0] : JSUndefined.INSTANCE;
-                    JSValue suppressed = childArgs.length > 1 ? childArgs[1] : JSUndefined.INSTANCE;
-                    String message = "";
-                    if (childArgs.length > 2 && !(childArgs[2] instanceof JSUndefined)) {
-                        message = JSTypeConversions.toString(childContext, childArgs[2]).value();
-                    }
-                    obj.set("error", error);
-                    obj.set("suppressed", suppressed);
-                    obj.set("message", new JSString(message));
-
-                    // Return undefined to use the thisObj created by the VM
-                    return JSUndefined.INSTANCE;
-                });
-        errorConstructor.set("prototype", errorPrototype);
-
-        // Don't set constructor type - let the JSNativeFunction lambda handle construction
-        // Store error name for potential future use
-        errorConstructor.set("[[ErrorName]]", new JSString(NAME));
-
-        // Set constructor property on prototype
-        errorPrototype.set("constructor", errorConstructor);
-
-        return errorConstructor;
+    public JSSuppressedError(JSContext context, String message, SourceLocation sourceLocation) {
+        super(context, NAME, message, sourceLocation);
     }
 
     /**
      * Get the main error.
      */
     public JSValue getError() {
-        return get("error");
+        return get(JSPropertyKey.ERROR);
     }
 
     /**
      * Get the suppressed error.
      */
     public JSValue getSuppressed() {
-        return get("suppressed");
+        return get(JSPropertyKey.SUPPRESSED);
+    }
+
+    public static JSValue create(JSContext context, JSValue... args) {
+        // SuppressedError(error, suppressed, message)
+        // Step 3: If message is not undefined, convert to string and create "message" property
+        String messageStr = readMessage(context, args, 2);
+        if (context.hasPendingException()) {
+            return JSUndefined.INSTANCE;
+        }
+
+        // Create the error object without message (we'll add it manually in the right order)
+        JSSuppressedError jsSuppressedError = context.createJSSuppressedError("");
+
+        // Per spec: property creation order is message, error, suppressed
+        // Step 3b: CreateNonEnumerableDataPropertyOrThrow(O, "message", messageString)
+        if (messageStr != null) {
+            jsSuppressedError.defineProperty(JSPropertyKey.MESSAGE, new JSString(messageStr),
+                    JSPropertyDescriptor.DataState.ConfigurableWritable);
+        }
+
+        // Step 4: CreateNonEnumerableDataPropertyOrThrow(O, "error", error)
+        JSValue error = JSValue.argumentOrUndefined(args, 0);
+        jsSuppressedError.defineProperty(JSPropertyKey.ERROR, error,
+                JSPropertyDescriptor.DataState.ConfigurableWritable);
+
+        // Step 5: CreateNonEnumerableDataPropertyOrThrow(O, "suppressed", suppressed)
+        JSValue suppressed = JSValue.argumentOrUndefined(args, 1);
+        jsSuppressedError.defineProperty(JSPropertyKey.SUPPRESSED, suppressed,
+                JSPropertyDescriptor.DataState.ConfigurableWritable);
+
+        // InstallErrorCause(O, options)
+        if (args.length > 3 && !JSError.installErrorCause(context, jsSuppressedError, args[3])) {
+            return JSUndefined.INSTANCE;
+        }
+
+        JSError.captureStackTraceBelowNewTarget(context, jsSuppressedError);
+        return jsSuppressedError;
+    }
+
+    public static JSObject createPrototype(JSContext context, JSValue... args) {
+        return JSErrorType.SuppressedError.createPrototype(context);
     }
 }

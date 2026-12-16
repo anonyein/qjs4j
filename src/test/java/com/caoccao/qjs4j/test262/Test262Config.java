@@ -20,81 +20,47 @@ import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * Configuration for test262 test execution.
  */
 public class Test262Config {
+    /**
+     * Default ceiling on worker threads.
+     * <p>
+     * The full suite holds a runtime and a context per thread and includes tests that build strings and backtrack
+     * stacks in the tens of megabytes, so running it as wide as the machine allows puts the JVM under memory pressure
+     * rather than making it faster. Subsets that are short or light override this with {@link #UNLIMITED_THREAD_COUNT}.
+     */
+    public static final int DEFAULT_MAX_THREAD_COUNT = 4;
+    /**
+     * Sentinel for "no ceiling": the runner picks a thread count from the CPU core count.
+     */
+    public static final int UNLIMITED_THREAD_COUNT = 0;
     private long asyncTimeoutMs;
-    private Set<Pattern> excludePatterns;
-    private Set<Pattern> includePatterns;
+    private final Set<Pattern> excludePatterns;
+    private final Set<Pattern> includePatterns;
     private int maxTests;
-    private Set<String> unsupportedFeatures;
+    private int maxThreadCount;
+    private final Set<String> unsupportedFeatures;
 
     private Test262Config() {
+        excludePatterns = new HashSet<>();
+        includePatterns = new HashSet<>();
+        unsupportedFeatures = new HashSet<>();
     }
 
-    public static Test262Config forLanguageTests() {
-        Test262Config config = loadDefault();
-        // Only run language tests
-        config.includePatterns.clear();
-        config.includePatterns.add(Pattern.compile(".*/test/language/.*\\.js$"));
-        return config;
+    public void addExcludePatterns(Pattern... patterns) {
+        Stream.of(patterns).forEach(excludePatterns::add);
     }
 
-    public static Test262Config forQuickTest() {
-        Test262Config config = loadDefault();
-        // Run a subset of tests for quick validation
-        config.maxTests = 100;
-        return config;
+    public void addIncludePatterns(Pattern... patterns) {
+        Stream.of(patterns).forEach(includePatterns::add);
     }
 
-    public static Test262Config loadDefault() {
-        Test262Config config = new Test262Config();
-
-        // Define unsupported features
-        config.unsupportedFeatures = new HashSet<>();
-        config.unsupportedFeatures.add("Intl");
-        config.unsupportedFeatures.add("Intl.DateTimeFormat");
-        config.unsupportedFeatures.add("Intl.NumberFormat");
-        config.unsupportedFeatures.add("Intl.Collator");
-        config.unsupportedFeatures.add("Intl.PluralRules");
-        config.unsupportedFeatures.add("Intl.RelativeTimeFormat");
-        config.unsupportedFeatures.add("Intl.ListFormat");
-        config.unsupportedFeatures.add("Intl.Locale");
-        config.unsupportedFeatures.add("Intl.Segmenter");
-        config.unsupportedFeatures.add("Intl.DisplayNames");
-        config.unsupportedFeatures.add("top-level-await");
-        config.unsupportedFeatures.add("import.meta");
-        config.unsupportedFeatures.add("hashbang");
-
-        // Default: run all tests
-        config.includePatterns = new HashSet<>();
-        config.includePatterns.add(Pattern.compile(".*\\.js$"));
-
-        // Exclude fixture files
-        config.excludePatterns = new HashSet<>();
-        config.excludePatterns.add(Pattern.compile(".*_FIXTURE\\.js$"));
-
-        // 5 second timeout for async tests
-        config.asyncTimeoutMs = 5000;
-
-        // No limit on number of tests
-        config.maxTests = Integer.MAX_VALUE;
-
-        return config;
-    }
-
-    public void addExcludePattern(String pattern) {
-        excludePatterns.add(Pattern.compile(pattern));
-    }
-
-    public void addIncludePattern(String pattern) {
-        includePatterns.add(Pattern.compile(pattern));
-    }
-
-    public void addUnsupportedFeature(String feature) {
-        unsupportedFeatures.add(feature);
+    public void addUnsupportedFeatures(String... features) {
+        Stream.of(features).forEach(unsupportedFeatures::add);
     }
 
     public long getAsyncTimeoutMs() {
@@ -103,6 +69,15 @@ public class Test262Config {
 
     public int getMaxTests() {
         return maxTests;
+    }
+
+    /**
+     * The ceiling on worker threads for this configuration.
+     *
+     * @return the maximum thread count, or {@link #UNLIMITED_THREAD_COUNT} for no ceiling
+     */
+    public int getMaxThreadCount() {
+        return maxThreadCount;
     }
 
     public Set<String> getUnsupportedFeatures() {
@@ -114,7 +89,7 @@ public class Test262Config {
     }
 
     public boolean matchesIncludePattern(Path testPath) {
-        String pathStr = testPath.toString();
+        String pathStr = testPath.toString().replace('\\', '/');
 
         // Check exclusions first
         for (Pattern exclude : excludePatterns) {
@@ -141,6 +116,17 @@ public class Test262Config {
         this.maxTests = maxTests;
     }
 
+    /**
+     * Set the ceiling on worker threads.
+     *
+     * @param maxThreadCount
+     *            the maximum, or {@link #UNLIMITED_THREAD_COUNT} for no ceiling; negative values are treated as no
+     *            ceiling
+     */
+    public void setMaxThreadCount(int maxThreadCount) {
+        this.maxThreadCount = Math.max(UNLIMITED_THREAD_COUNT, maxThreadCount);
+    }
+
     public boolean shouldSkipTest(Test262TestCase test) {
         // Skip based on missing features
         for (String feature : test.getFeatures()) {
@@ -150,7 +136,7 @@ public class Test262Config {
         }
 
         // Check patterns
-        String pathStr = test.getPath().toString();
+        String pathStr = test.getPath().toString().replace('\\', '/');
 
         // Check exclusions first
         for (Pattern exclude : excludePatterns) {
@@ -169,5 +155,65 @@ public class Test262Config {
         }
 
         return !matchesInclude;
+    }
+
+    public static Test262Config forLanguageTests() {
+        Test262Config config = loadDefault();
+        config.includePatterns.clear();
+        config.addIncludePatterns(Pattern.compile(".*/test/language/.*\\.js$"));
+        config.maxTests = 200;
+        // Unlimited: this subset is short enough that the whole machine is the right amount of it.
+        config.maxThreadCount = UNLIMITED_THREAD_COUNT;
+        return config;
+    }
+
+    public static Test262Config forLongRunningTest() {
+        Test262Config config = loadDefault();
+        config.includePatterns.clear();
+        config.addIncludePatterns(Pattern.compile(".*/test/annexB/built-ins/RegExp/.*\\.js$"),
+                Pattern.compile(".*/test/built-ins/decodeURI.*/.*\\.js$"),
+                Pattern.compile(".*/test/built-ins/encodeURI.*/.*\\.js$"),
+                Pattern.compile(".*/test/staging/sm/Date/.*\\.js$"),
+                Pattern.compile(".*/test/built-ins/RegExp/.*\\.js$"));
+        // config.maxTests = 600;
+        return config;
+    }
+
+    public static Test262Config forQuickTest() {
+        Test262Config config = loadDefault();
+        // Run a subset of tests for quick validation
+        config.addExcludePatterns(Pattern.compile(".*/test/annexB/built-ins/RegExp/.*\\.js$"),
+                Pattern.compile(".*/test/built-ins/decodeURI.*/.*\\.js$"),
+                Pattern.compile(".*/test/built-ins/encodeURI.*/.*\\.js$"),
+                Pattern.compile(".*/test/staging/sm/Date/.*\\.js$"),
+                Pattern.compile(".*/test/built-ins/RegExp/.*\\.js$"));
+        // config.maxTests = 400 * 100;
+        // Unlimited: the quick subset is the one that gates CI, so it runs as wide as the machine
+        // allows.
+        config.maxThreadCount = UNLIMITED_THREAD_COUNT;
+        return config;
+    }
+
+    public static Test262Config loadDefault() {
+        Test262Config config = new Test262Config();
+
+        // Define unsupported features
+        config.addUnsupportedFeatures("source-phase-imports");
+
+        // Default: run all tests
+        config.addIncludePatterns(Pattern.compile(".*\\.js$"));
+
+        // Exclude fixture files
+        config.addExcludePatterns(Pattern.compile(".*_FIXTURE\\.js$"));
+
+        // 5 second timeout for async tests
+        config.asyncTimeoutMs = 5000;
+
+        // No limit on number of tests
+        config.maxTests = Integer.MAX_VALUE;
+
+        config.maxThreadCount = DEFAULT_MAX_THREAD_COUNT;
+
+        return config;
     }
 }

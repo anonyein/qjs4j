@@ -28,8 +28,7 @@ import java.util.regex.Pattern;
  * Parses test262 test files extracting YAML frontmatter and JavaScript code.
  */
 public class Test262Parser {
-    private static final Pattern FRONTMATTER_PATTERN =
-            Pattern.compile("/\\*---\\s*(.+?)\\s*---\\*/", Pattern.DOTALL);
+    private static final Pattern FRONTMATTER_PATTERN = Pattern.compile("/\\*---\\s*(.+?)\\s*---\\*/", Pattern.DOTALL);
 
     private String extractValue(String line, String prefix) {
         String value = line.substring(prefix.length()).trim();
@@ -46,9 +45,9 @@ public class Test262Parser {
         return value;
     }
 
-    public Test262TestCase parse(Path testFile) throws IOException {
+    public void parse(Test262TestCase testCase) throws IOException {
+        Path testFile = testCase.getPath();
         String content = Files.readString(testFile);
-        Test262TestCase testCase = new Test262TestCase(testFile);
 
         Matcher matcher = FRONTMATTER_PATTERN.matcher(content);
 
@@ -56,15 +55,15 @@ public class Test262Parser {
             String yaml = matcher.group(1);
             parseYaml(yaml, testCase);
 
-            // Extract JavaScript code after frontmatter
-            int codeStart = matcher.end();
-            testCase.setCode(content.substring(codeStart).trim());
+            // Remove frontmatter block while preserving all source text before and after it.
+            // Hashbang tests intentionally place executable source before frontmatter.
+            String code = content.substring(0, matcher.start()) + content.substring(matcher.end());
+            testCase.setCode(code);
         } else {
             // No frontmatter - entire file is code
             testCase.setCode(content);
         }
 
-        return testCase;
     }
 
     private Set<String> parseArray(String line, int currentIndex, String[] lines) {
@@ -117,7 +116,7 @@ public class Test262Parser {
     }
 
     private void parseYaml(String yaml, Test262TestCase testCase) {
-        String[] lines = yaml.split("\n");
+        String[] lines = yaml.split("\\r\\n?|\\n");
 
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i].trim();
@@ -140,8 +139,7 @@ public class Test262Parser {
 
     private String removeQuotes(String str) {
         str = str.trim();
-        if ((str.startsWith("\"") && str.endsWith("\"")) ||
-                (str.startsWith("'") && str.endsWith("'"))) {
+        if ((str.startsWith("\"") && str.endsWith("\"")) || (str.startsWith("'") && str.endsWith("'"))) {
             return str.substring(1, str.length() - 1);
         }
         return str;

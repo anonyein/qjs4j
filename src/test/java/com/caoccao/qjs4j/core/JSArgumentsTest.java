@@ -20,8 +20,7 @@ import com.caoccao.qjs4j.BaseJavetTest;
 import org.junit.jupiter.api.Test;
 
 /**
- * Tests for the ECMAScript arguments object.
- * The arguments object is an array-like object accessible inside functions
+ * Tests for the ECMAScript arguments object. The arguments object is an array-like object accessible inside functions
  * that contains the values of the arguments passed to that function.
  */
 public class JSArgumentsTest extends BaseJavetTest {
@@ -211,6 +210,88 @@ public class JSArgumentsTest extends BaseJavetTest {
     }
 
     @Test
+    public void testArrowFunctionsReadTheArgumentsBindingOfTheirFunction() {
+        // As in QuickJS, an arrow function captures the binding: a write to it, or a var of eval code, changes what the
+        // arrow functions there read, and before that they read the function's own object.
+        assertStringWithJavet("""
+                (function () {
+                  var h = () => arguments;
+                  var nested = () => () => arguments;
+                  var same = h() === arguments && nested()() === arguments;
+                  arguments = 5;
+                  return [same, h(), nested()()].join();
+                })(1)""", """
+                (function () {
+                  var h = () => arguments;
+                  eval('var arguments = 2');
+                  return '' + h() + (() => arguments)();
+                })()""", """
+                (function () {
+                  (() => { [arguments] = [5]; })();
+                  (() => { ({ a: arguments } = { a: 6 }); })();
+                  return '' + arguments;
+                })()""",
+                """
+                        (function (arguments) { return '' + (() => arguments)() + ((arguments) => () => arguments)(4)(); })(3)""",
+                """
+                        (function (a) { return '' + (() => eval('arguments[0]'))() + eval('(() => arguments[0])()'); })(7)""");
+        // Where no function provides one, an arrow resolves the name as any other: to a with object's property, or to
+        // nothing in a module or in code that is no function's.
+        assertStringWithJavet("""
+                (function () { with ({ arguments: 1 }) { return '' + (() => arguments)(); } })()""", """
+                (() => typeof arguments)()""", """
+                (function () { return class extends (() => arguments.length ? Object : Array)() {}; })(1).name""");
+        moduleMode = true;
+        assertStringWithJavet("""
+                export {};
+                (() => typeof arguments)()""");
+    }
+
+    @Test
+    public void testMappedArgumentsDeleteBreaksLink() {
+        assertStringWithJavet("""
+                function test(a) {
+                    delete arguments[0];
+                    a = 9;
+                    return String(arguments[0]);
+                }
+                test(1);
+                """);
+    }
+
+    @Test
+    public void testMappedArgumentsParameterToArguments() {
+        assertIntegerWithJavet("""
+                function test(a) {
+                    a = 7;
+                    return arguments[0];
+                }
+                test(1);
+                """);
+    }
+
+    @Test
+    public void testMappedArgumentsStableIdentity() {
+        assertBooleanWithJavet("""
+                function test(a) {
+                    return arguments === arguments;
+                }
+                test(1);
+                """);
+    }
+
+    @Test
+    public void testMappedArgumentsWriteThrough() {
+        assertIntegerWithJavet("""
+                function test(a) {
+                    arguments[0] = 11;
+                    return a;
+                }
+                test(1);
+                """);
+    }
+
+    @Test
     public void testRestParameterAccess() {
         assertIntegerWithJavet("""
                 function test(a, ...rest) {
@@ -295,5 +376,28 @@ public class JSArgumentsTest extends BaseJavetTest {
                     return numbers.reduce((a, b) => a + b, 0);
                 }
                 test(1, 2, 3, 4, 5);""");
+    }
+
+    @Test
+    public void testStrictArgumentsAreUnmapped() {
+        assertIntegerWithJavet("""
+                function test(a) {
+                    'use strict';
+                    arguments[0] = 13;
+                    return a;
+                }
+                test(1);
+                """);
+    }
+
+    @Test
+    public void testUnmappedWithDefaultParameters() {
+        assertIntegerWithJavet("""
+                function test(a = 1) {
+                    arguments[0] = 21;
+                    return a;
+                }
+                test(2);
+                """);
     }
 }

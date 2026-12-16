@@ -16,71 +16,62 @@
 
 package com.caoccao.qjs4j.core;
 
+import com.caoccao.qjs4j.builtins.number.MathObject;
+import com.caoccao.qjs4j.exceptions.JSException;
+import com.caoccao.qjs4j.exceptions.JSVirtualMachineException;
+
 /**
  * Represents a native (Java-implemented) JavaScript function.
  */
 public final class JSNativeFunction extends JSFunction {
-    private final NativeCallback callback;
+    public static final String NAME = JSFunction.NAME;
+    private final JSNativeCallback callback;
+    /** Whether the functions this one calls report its caller as theirs; see {@link #isCallerTransparent()}. */
+    private boolean callerTransparent;
     private final boolean isConstructor;
     private final int length;
     private final String name;
     private final boolean requiresNew;
 
-    public JSNativeFunction(String name, int length, NativeCallback callback) {
-        this(name, length, callback, true, false);
+    public JSNativeFunction(JSContext context, String name, int length, JSNativeCallback callback) {
+        this(context, name, length, callback, false, false);
     }
 
-    public JSNativeFunction(String name, int length, NativeCallback callback, boolean isConstructor) {
-        this(name, length, callback, isConstructor, false);
+    public JSNativeFunction(JSContext context, String name, int length, JSNativeCallback callback,
+            boolean isConstructor) {
+        this(context, name, length, callback, isConstructor, false);
     }
 
-    public JSNativeFunction(String name, int length, NativeCallback callback, boolean isConstructor, boolean requiresNew) {
-        super(); // Initialize as JSObject
+    public JSNativeFunction(JSContext context, String name, int length, JSNativeCallback callback,
+            boolean isConstructor, boolean requiresNew) {
+        super(context); // Initialize as JSObject
         this.name = name;
         this.length = length;
         this.callback = callback;
         this.isConstructor = isConstructor;
         this.requiresNew = requiresNew;
 
-        // Set up function properties on the object
-        // Functions are objects in JavaScript and have these standard properties
-        // Use empty string for name property if name is null (e.g., Function.prototype)
-
-        // Per ECMAScript spec, the "name" property has attributes:
-        // { [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true }
-        this.defineProperty(
-                PropertyKey.fromString("name"),
-                PropertyDescriptor.dataDescriptor(
-                        new JSString(this.name != null ? this.name : ""),
-                        false, // writable
-                        false, // enumerable
-                        true   // configurable
-                )
-        );
-
-        // Per ECMAScript spec, the "length" property has attributes:
-        // { [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true }
-        this.defineProperty(
-                PropertyKey.fromString("length"),
-                PropertyDescriptor.dataDescriptor(
-                        new JSNumber(this.length),
-                        false, // writable
-                        false, // enumerable
-                        true   // configurable
-                )
-        );
+        initializeNameAndLength(name == null ? "" : name, JSNumber.of(length));
 
         // Native functions have a prototype property only if they are constructors
         if (isConstructor) {
-            JSObject funcPrototype = new JSObject();
-            funcPrototype.set("constructor", this);
-            this.set("prototype", funcPrototype);
+            initializeConstructorPrototype(JSPropertyDescriptor.DataState.ConfigurableWritable);
         }
     }
 
     @Override
-    public JSValue call(JSContext context, JSValue thisArg, JSValue[] args) {
-        return callback.call(context, thisArg, args);
+    public JSValue call(JSContext context, JSValue thisArg, JSValue... args) {
+        if (requiresNew && context.getConstructorNewTarget() == null) {
+            String constructorName = name != null ? name : "constructor";
+            String errorMessage;
+            if (JSPromise.NAME.equals(constructorName)) {
+                errorMessage = "Promise constructor cannot be invoked without 'new'";
+            } else {
+                errorMessage = "Constructor " + constructorName + " requires 'new'";
+            }
+            return context.throwTypeError(errorMessage);
+        }
+        return callInRealm(context, getRealmContext(), callback, thisArg, args);
     }
 
     @Override
@@ -93,8 +84,29 @@ public final class JSNativeFunction extends JSFunction {
         return name;
     }
 
+    @Override
+    protected boolean hasOrdinaryNamedProperties() {
+        return true;
+    }
+
+    /**
+     * Whether a function this one calls sees its caller through it, for the legacy {@code caller} accessor: true for
+     * the built-ins that only forward a call, {@code Function.prototype.call} and {@code apply}, {@code Reflect.apply}
+     * and an indirect {@code eval}, as in V8. Any other native function is the caller's boundary, and the function it
+     * calls has no caller.
+     *
+     * @return true when transparent
+     */
+    public boolean isCallerTransparent() {
+        return callerTransparent;
+    }
+
     public boolean isConstructor() {
         return isConstructor;
+    }
+
+    public void markCallerTransparent() {
+        callerTransparent = true;
     }
 
     public boolean requiresNew() {
@@ -103,15 +115,22 @@ public final class JSNativeFunction extends JSFunction {
 
     @Override
     public String toString() {
-        // null name means no name at all (e.g., Function.prototype)
-        // empty string name means use "anonymous" (e.g., unnamed functions)
-        if (name == null) {
-            return "function () { [native code] }";
-        } else if (name.isEmpty()) {
-            return "function anonymous() { [native code] }";
-        } else {
-            return "function " + name + "() { [native code] }";
+        // QuickJS/V8 native function string form is single-line.
+        String displayName = (name != null) ? name : "";
+        return "function " + displayName + "() { [native code] }";
+    }
+
+    /**
+     * Call a pure unary Math built-in with an already numeric argument. Return null if the caller must perform a full
+     * native call, including any realm switch or constructor checks.
+     */
+    public JSNumber tryCallNumber(JSContext context, JSNumber argument) {
+        if (callback instanceof MathObject.Unary operation && getRealmContext() == context && !requiresNew
+                && getConstructorType() == null) {
+            context.getVirtualMachine().checkExecutionInterrupt();
+            return operation.apply(argument.value());
         }
+        return null;
     }
 
     @Override
@@ -119,8 +138,45 @@ public final class JSNativeFunction extends JSFunction {
         return JSValueType.FUNCTION;
     }
 
-    @FunctionalInterface
-    public interface NativeCallback {
-        JSValue call(JSContext context, JSValue thisArg, JSValue[] args);
+    /**
+     * Call a native function of another realm than its caller's. The callback runs as that realm's code, so a getter or
+     * a proxy trap it reaches leaves its error in that realm's context, where the callback looks for it; the error the
+     * callback leaves there is moved to the caller's context. An exception that context held before the call is not the
+     * callback's: it is set aside for the call and put back after it.
+     */
+    private static JSValue callInOtherRealm(JSContext context, JSContext callbackContext, JSNativeCallback callback,
+            JSValue thisArg, JSValue[] args) {
+        JSRuntime runtime = callbackContext.getRuntime();
+        JSContext previousExecutingContext = runtime.getCurrentExecutingContext();
+        JSValue earlierException = callbackContext.takePendingException();
+        runtime.setCurrentExecutingContext(callbackContext);
+        try {
+            JSValue result = callback.call(callbackContext, thisArg, args);
+            if (callbackContext.hasPendingException()) {
+                context.setPendingException(callbackContext.getPendingException());
+                callbackContext.clearPendingException();
+            }
+            return result;
+        } catch (JSException | JSVirtualMachineException exception) {
+            if (callbackContext.hasPendingException()) {
+                context.setPendingException(callbackContext.getPendingException());
+                callbackContext.clearPendingException();
+            }
+            throw exception;
+        } finally {
+            runtime.setCurrentExecutingContext(previousExecutingContext);
+            if (earlierException != null) {
+                callbackContext.setPendingException(earlierException);
+            }
+        }
+    }
+
+    public static JSValue callInRealm(JSContext context, JSContext callbackContext, JSNativeCallback callback,
+            JSValue thisArg, JSValue[] args) {
+        context.getVirtualMachine().checkExecutionInterrupt();
+        if (callbackContext != context && callbackContext != null) {
+            return callInOtherRealm(context, callbackContext, callback, thisArg, args);
+        }
+        return callback.call(callbackContext, thisArg, args);
     }
 }

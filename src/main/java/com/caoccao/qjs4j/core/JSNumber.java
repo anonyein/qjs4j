@@ -21,8 +21,41 @@ import com.caoccao.qjs4j.utils.DtoaConverter;
 /**
  * Represents a JavaScript number value (IEEE 754 double-precision).
  */
-public record JSNumber(double value) implements JSValue {
+public final class JSNumber extends JSValue {
+    /**
+     * Shared instances of the integers {@link #CACHE_LOW} to {@link #CACHE_HIGH}, which include the time zone offsets
+     * in minutes that the Date APIs return.
+     */
+    private static final JSNumber[] CACHE;
+
+    private static final int CACHE_HIGH = 2048;
+
+    private static final int CACHE_LOW = -2048;
+
     public static final String NAME = "number";
+
+    static {
+        CACHE = new JSNumber[CACHE_HIGH - CACHE_LOW + 1];
+        for (int i = CACHE_LOW; i <= CACHE_HIGH; i++) {
+            CACHE[i - CACHE_LOW] = new JSNumber(i);
+        }
+    }
+
+    private final double value;
+
+    public JSNumber(double value) {
+        this.value = value;
+    }
+
+    @Override
+    public boolean equals(Object object) {
+        return object instanceof JSNumber other && Double.compare(value, other.value) == 0;
+    }
+
+    @Override
+    public int hashCode() {
+        return Double.hashCode(value);
+    }
 
     @Override
     public Object toJavaObject() {
@@ -37,5 +70,44 @@ public record JSNumber(double value) implements JSValue {
     @Override
     public JSValueType type() {
         return JSValueType.NUMBER;
+    }
+
+    public double value() {
+        return value;
+    }
+
+    /**
+     * Returns a JSNumber for the given double value. Uses a cache for small integer values to reduce allocation.
+     */
+    public static JSNumber of(double value) {
+        int intVal = (int) value;
+        if (intVal == value && intVal >= CACHE_LOW && intVal <= CACHE_HIGH) {
+            // Exclude -0.0 which must remain distinct from +0.0
+            if (intVal == 0 && Double.doubleToRawLongBits(value) != 0L) {
+                return new JSNumber(value);
+            }
+            return CACHE[intVal - CACHE_LOW];
+        }
+        return new JSNumber(value);
+    }
+
+    /**
+     * Returns a JSNumber for the given int value. Uses a cache for small integer values to reduce allocation.
+     */
+    public static JSNumber of(int value) {
+        if (value >= CACHE_LOW && value <= CACHE_HIGH) {
+            return CACHE[value - CACHE_LOW];
+        }
+        return new JSNumber(value);
+    }
+
+    /**
+     * Returns a JSNumber for the given long value. Uses a cache for small integer values to reduce allocation.
+     */
+    public static JSNumber of(long value) {
+        if (value >= CACHE_LOW && value <= CACHE_HIGH) {
+            return CACHE[(int) value - CACHE_LOW];
+        }
+        return new JSNumber(value);
     }
 }

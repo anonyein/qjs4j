@@ -16,67 +16,39 @@
 
 package com.caoccao.qjs4j.core;
 
-import java.util.LinkedHashSet;
+import com.caoccao.qjs4j.core.collection.CollectionInitializer;
+import com.caoccao.qjs4j.core.collection.JSKeyedCollection;
+import com.caoccao.qjs4j.core.collection.OrderedHashTable;
+
+import java.util.*;
 
 /**
- * Represents a JavaScript Set object.
- * Sets maintain insertion order and use SameValueZero equality for values.
+ * Represents a JavaScript Set object. Sets maintain insertion order and use SameValueZero equality for values.
  */
-public final class JSSet extends JSObject {
+public final class JSSet extends JSKeyedCollection {
     public static final String NAME = "Set";
-    // Use LinkedHashSet to maintain insertion order
-    // Use KeyWrapper from JSMap for consistent SameValueZero equality
-    private final LinkedHashSet<JSMap.KeyWrapper> data;
 
     /**
      * Create an empty Set.
      */
-    public JSSet() {
-        super();
-        this.data = new LinkedHashSet<>();
+    public JSSet(JSContext context) {
+        super(context);
     }
 
-    public static JSSet create(JSContext context, JSValue... args) {
-        // Create Set object
-        JSSet setObj = new JSSet();
-        // If an iterable is provided, populate the set
-        if (args.length > 0 && !(args[0] instanceof JSUndefined) && !(args[0] instanceof JSNull)) {
-            JSValue iterableArg = args[0];
-            // Handle array directly for efficiency
-            if (iterableArg instanceof JSArray arr) {
-                for (long i = 0; i < arr.getLength(); i++) {
-                    JSValue value = arr.get((int) i);
-                    setObj.setAdd(value);
-                }
-            } else if (iterableArg instanceof JSObject) {
-                // Try to get iterator
-                JSValue iterator = JSIteratorHelper.getIterator(context, iterableArg);
-                if (iterator instanceof JSIterator iter) {
-                    // Iterate and populate
-                    while (true) {
-                        JSObject nextResult = iter.next();
-                        if (nextResult == null) {
-                            break;
-                        }
-                        JSValue done = nextResult.get("done");
-                        if (done == JSBoolean.TRUE) {
-                            break;
-                        }
-                        JSValue value = nextResult.get("value");
-                        setObj.setAdd(value);
-                    }
-                }
-            }
-        }
-        context.transferPrototype(setObj, NAME);
-        return setObj;
+    public IterationCursor createIterationCursor() {
+        return new IterationCursor(data.cursor());
+    }
+
+    public JSValue nextIterationValue(IterationCursor cursor) {
+        return cursor.cursor.next();
     }
 
     /**
      * Add a value to the Set.
      */
     public void setAdd(JSValue value) {
-        data.add(new JSMap.KeyWrapper(value));
+        JSValue key = OrderedHashTable.normalizeKey(value);
+        data.putIfAbsent(key, key);
     }
 
     /**
@@ -90,21 +62,14 @@ public final class JSSet extends JSObject {
      * Delete a value from the Set.
      */
     public boolean setDelete(JSValue value) {
-        return data.remove(new JSMap.KeyWrapper(value));
+        return data.remove(value);
     }
 
     /**
      * Check if the Set has a value.
      */
     public boolean setHas(JSValue value) {
-        return data.contains(new JSMap.KeyWrapper(value));
-    }
-
-    /**
-     * Get the number of values in the Set.
-     */
-    public int size() {
-        return data.size();
+        return data.containsKey(value);
     }
 
     @Override
@@ -115,7 +80,24 @@ public final class JSSet extends JSObject {
     /**
      * Get all values as an iterable.
      */
-    public Iterable<JSMap.KeyWrapper> values() {
-        return data;
+    public Iterable<JSValue> values() {
+        return data.keys();
+    }
+
+    public static JSObject create(JSContext context, JSValue... args) {
+        JSSet setObj = context.createJSSet();
+        CollectionInitializer.initializePrototypeFromNewTarget(context, setObj, NAME);
+        if (context.hasPendingException()) {
+            return CollectionInitializer.returnAbruptResult(context, setObj);
+        }
+        return CollectionInitializer.initializeFromIterable(context, setObj, args, false);
+    }
+
+    public static final class IterationCursor {
+        private final OrderedHashTable.Cursor<JSValue> cursor;
+
+        private IterationCursor(OrderedHashTable.Cursor<JSValue> cursor) {
+            this.cursor = cursor;
+        }
     }
 }

@@ -16,81 +16,22 @@
 
 package com.caoccao.qjs4j.core;
 
-import java.util.WeakHashMap;
+import com.caoccao.qjs4j.core.collection.CollectionInitializer;
+import com.caoccao.qjs4j.core.collection.JSWeakCollection;
+import com.caoccao.qjs4j.exceptions.JSTypeErrorException;
 
 /**
- * Represents a JavaScript WeakMap object.
- * Keys must be objects and are weakly referenced.
- * WeakMaps are not enumerable.
+ * A JavaScript WeakMap. Collectible keys hold their entries in a weak entry table. Entries for well-known symbols live
+ * on the collection so independent runtimes can use the same symbol concurrently.
  */
-public final class JSWeakMap extends JSObject {
+public final class JSWeakMap extends JSWeakCollection {
     public static final String NAME = "WeakMap";
-    // Use WeakHashMap for automatic garbage collection of keys
-    // Keys are compared by identity (reference equality)
-    private final WeakHashMap<JSObject, JSValue> data;
 
     /**
      * Create an empty WeakMap.
      */
-    public JSWeakMap() {
-        super();
-        this.data = new WeakHashMap<>();
-    }
-
-    public static JSObject create(JSContext context, JSValue... args) {
-        // Create WeakMap object
-        JSWeakMap weakMapObj = new JSWeakMap();
-        // If an iterable is provided, populate the weakmap
-        if (args.length > 0 && !(args[0] instanceof JSUndefined) && !(args[0] instanceof JSNull)) {
-            JSValue iterableArg = args[0];
-            // Handle array directly for efficiency
-            if (iterableArg instanceof JSArray arr) {
-                for (long i = 0; i < arr.getLength(); i++) {
-                    JSValue entry = arr.get((int) i);
-                    if (!(entry instanceof JSObject entryObj)) {
-                        return context.throwTypeError("Iterator value must be an object");
-                    }
-                    // Get key and value from entry [key, value]
-                    JSValue key = entryObj.get(0);
-                    JSValue value = entryObj.get(1);
-                    // WeakMap requires object keys
-                    if (!(key instanceof JSObject)) {
-                        return context.throwTypeError("WeakMap key must be an object");
-                    }
-                    weakMapObj.weakMapSet((JSObject) key, value);
-                }
-            } else if (iterableArg instanceof JSObject) {
-                // Try to get iterator
-                JSValue iterator = JSIteratorHelper.getIterator(context, iterableArg);
-                if (iterator instanceof JSIterator iter) {
-                    // Iterate and populate
-                    while (true) {
-                        JSObject nextResult = iter.next();
-                        if (nextResult == null) {
-                            break;
-                        }
-                        JSValue done = nextResult.get("done");
-                        if (done == JSBoolean.TRUE) {
-                            break;
-                        }
-                        JSValue entry = nextResult.get("value");
-                        if (!(entry instanceof JSObject entryObj)) {
-                            return context.throwTypeError("Iterator value must be an object");
-                        }
-                        // Get key and value from entry [key, value]
-                        JSValue key = entryObj.get(0);
-                        JSValue value = entryObj.get(1);
-                        // WeakMap requires object keys
-                        if (!(key instanceof JSObject)) {
-                            return context.throwTypeError("WeakMap key must be an object");
-                        }
-                        weakMapObj.weakMapSet((JSObject) key, value);
-                    }
-                }
-            }
-        }
-        context.transferPrototype(weakMapObj, NAME);
-        return weakMapObj;
+    public JSWeakMap(JSContext context) {
+        super(context);
     }
 
     @Override
@@ -101,30 +42,64 @@ public final class JSWeakMap extends JSObject {
     /**
      * Delete a key from the WeakMap.
      */
-    public boolean weakMapDelete(JSObject key) {
-        return data.remove(key) != null;
+    public boolean weakMapDelete(JSValue key) {
+        return deleteEntry(key);
     }
 
     /**
      * Get a value from the WeakMap by key.
      */
-    public JSValue weakMapGet(JSObject key) {
-        JSValue value = data.get(key);
-        return value != null ? value : JSUndefined.INSTANCE;
+    public JSValue weakMapGet(JSValue key) {
+        JSValue value = getEntry(key);
+        return value == null ? JSUndefined.INSTANCE : value;
     }
 
     /**
      * Check if the WeakMap has a key.
      */
-    public boolean weakMapHas(JSObject key) {
-        return data.containsKey(key);
+    public boolean weakMapHas(JSValue key) {
+        return getEntry(key) != null;
     }
 
     /**
      * Set a key-value pair in the WeakMap.
-     * Key must be an object.
+     * <p>
+     * The key must be an object or an <em>unregistered</em> symbol, exactly as {@code WeakMap.prototype.set} requires —
+     * see {@link #isWeakMapKey(JSValue)}. The value may be any value, including {@code undefined}.
+     *
+     * @param key
+     *            the key
+     * @param value
+     *            the value
+     * @throws JSTypeErrorException
+     *             when the key cannot be held weakly
      */
-    public void weakMapSet(JSObject key, JSValue value) {
-        data.put(key, value);
+    public void weakMapSet(JSValue key, JSValue value) {
+        if (!putEntry(key, value == null ? JSUndefined.INSTANCE : value)) {
+            throw new JSTypeErrorException("Invalid WeakMap key type");
+        }
+    }
+
+    public static JSObject create(JSContext context, JSValue... args) {
+        JSWeakMap weakMapObj = context.createJSWeakMap();
+        CollectionInitializer.initializePrototypeFromNewTarget(context, weakMapObj, NAME);
+        if (context.hasPendingException()) {
+            return CollectionInitializer.returnAbruptResult(context, weakMapObj);
+        }
+        return CollectionInitializer.initializeFromIterable(context, weakMapObj, args, true);
+    }
+
+    /**
+     * Whether a value may be held weakly as a key.
+     * <p>
+     * Objects and unregistered symbols can, per ES2024 CanBeHeldWeakly. A symbol from {@code Symbol.for} cannot: the
+     * global registry keeps it alive for the realm's lifetime, so an entry keyed on one could never be collected.
+     *
+     * @param key
+     *            the candidate key
+     * @return true when the key can be held weakly
+     */
+    public static boolean isWeakMapKey(JSValue key) {
+        return JSTypeChecking.canBeHeldWeakly(key);
     }
 }

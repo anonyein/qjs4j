@@ -16,49 +16,245 @@
 
 package com.caoccao.qjs4j.core;
 
+import com.caoccao.qjs4j.core.iterator.JSGeneratorState;
+import com.caoccao.qjs4j.core.iterator.JSIteratorHelper;
+import com.caoccao.qjs4j.core.value.JSStackValue;
+import com.caoccao.qjs4j.exceptions.JSVirtualMachineException;
+import com.caoccao.qjs4j.vm.YieldResult;
+
 /**
- * Represents a JavaScript Generator object.
- * Based on ES2020 Generator specification (simplified).
+ * Represents a JavaScript Generator object. Based on QuickJS JS_CLASS_GENERATOR and JSGeneratorData.
  * <p>
- * A generator is both an iterator and an iterable.
- * It implements the generator protocol with next(), return(), and throw() methods.
+ * Supports two modes: - Bytecode generators: created by function* declarations/expressions, execution managed by
+ * GeneratorState and the VM - Iterator function generators: simplified mode using an IteratorFunction callback
  * <p>
- * This is a simplified implementation that wraps an iterator function.
- * In a full implementation, generators would support yield expressions
- * and maintain execution state across calls.
+ * Prototype methods (next, return, throw) are defined on Generator.prototype in JSGlobalObject, not on each instance.
  */
 public final class JSGenerator extends JSObject {
+    public static final String NAME = "Generator";
     private final JSContext context;
-    private final JSIterator.IteratorFunction iteratorFunction;
     private boolean done;
-    private JSValue returnValue;
-    private GeneratorState state;
+    private final JSGeneratorState generatorState;
+    private final JSIterator.IteratorFunction iteratorFunction;
+    private JSValue returnValue = JSUndefined.INSTANCE;
+    private State state;
 
     /**
-     * Create a generator with the given iteration logic.
-     * Simplified: uses an iterator function rather than bytecode with yield.
+     * Create a generator backed by bytecode execution. Used by JSBytecodeFunction.call() for function* generators.
+     */
+    public JSGenerator(JSContext context, JSGeneratorState generatorState) {
+        super(context);
+        this.context = context;
+        this.generatorState = generatorState;
+        this.iteratorFunction = null;
+        this.state = State.SUSPENDED_START;
+    }
+
+    /**
+     * Create a generator with the given iteration logic. Used for manually created generators (fromArray,
+     * fromIteratorFunction).
      */
     public JSGenerator(JSContext context, JSIterator.IteratorFunction iteratorFunction) {
-        super();
+        super(context);
         this.context = context;
+        this.generatorState = null;
         this.iteratorFunction = iteratorFunction;
-        this.done = false;
-        this.returnValue = JSUndefined.INSTANCE;
-        this.state = GeneratorState.SUSPENDED_START;
+        this.state = State.SUSPENDED_START;
+    }
+
+    public JSObject completeReturnWithoutResume(JSValue value) {
+        JSValue returnValue = value != null ? value : JSUndefined.INSTANCE;
+        state = State.COMPLETED;
+        done = true;
+        if (generatorState != null) {
+            generatorState.setCompleted(true);
+        }
+        return context.createIteratorResult(returnValue, true);
+    }
+
+    /**
+     * Get the current state of the generator.
+     */
+    public State getState() {
+        return state;
+    }
+
+    private boolean isDelegating() {
+        return generatorState != null && generatorState.getLastYieldType() == YieldResult.Type.YIELD_STAR;
+    }
+
+    /**
+     * Generator.prototype.next(value) Based on QuickJS js_generator_next with GEN_MAGIC_NEXT.
+     */
+    public JSObject next(JSValue value) {
+        JSValue result = resumeNext(value);
+        return state == State.SUSPENDED_YIELD ? suspendedResult(result) : context.createIteratorResult(result, true);
+    }
+
+    private JSValue nextBytecode(JSValue value) {
+        if (generatorState.isCompleted()) {
+            state = State.COMPLETED;
+            return JSUndefined.INSTANCE;
+        }
+
+        try {
+            JSValue yieldValue = context.getVirtualMachine().executeGeneratorNext(generatorState, value);
+            if (generatorState.isAwaitSuspended()) {
+                state = State.SUSPENDED_YIELD;
+                return JSUndefined.INSTANCE;
+            }
+            if (generatorState.isCompleted()) {
+                state = State.COMPLETED;
+                return yieldValue;
+            }
+            state = State.SUSPENDED_YIELD;
+            return yieldValue;
+        } catch (RuntimeException e) {
+            state = State.COMPLETED;
+            generatorState.setCompleted(true);
+            recordExecutionError(e);
+            throw e;
+        }
+    }
+
+    private JSValue nextIterator() {
+        if (done) {
+            state = State.COMPLETED;
+            return returnValue;
+        }
+
+        JSIterator.IteratorResult result = iteratorFunction.next();
+
+        if (result.done) {
+            done = true;
+            state = State.COMPLETED;
+            returnValue = result.value;
+        } else {
+            state = State.SUSPENDED_YIELD;
+        }
+        return result.value == null ? JSUndefined.INSTANCE : result.value;
+    }
+
+    private void recordExecutionError(RuntimeException e) {
+        if (context.hasPendingException()) {
+            return;
+        }
+        if (e instanceof JSVirtualMachineException vm && vm.getJsValue() != null) {
+            context.setPendingException(vm.getJsValue());
+        } else {
+            context.throwError(e.getMessage() == null ? "Generator execution failed" : e.getMessage());
+        }
+    }
+
+    private JSObject resumeAbrupt(JSGeneratorState.ResumeKind kind, JSValue value) {
+        if (state == State.EXECUTING) {
+            context.throwTypeError("cannot invoke a running generator");
+            return context.createIteratorResult(JSUndefined.INSTANCE, true);
+        }
+        boolean throwing = kind == JSGeneratorState.ResumeKind.THROW;
+        if (state == State.COMPLETED || state == State.SUSPENDED_START || generatorState == null) {
+            if (throwing) {
+                context.setPendingException(value);
+            }
+            return completeReturnWithoutResume(throwing ? JSUndefined.INSTANCE : value);
+        }
+
+        // Resume through finally blocks and yield* delegates before completing.
+        state = State.EXECUTING;
+        if (!generatorState.hasSuspendedExecutionState()) {
+            generatorState.recordResume(kind, value);
+        } else if (!generatorState.hasPendingResumeRecord()) {
+            generatorState.setPendingResumeRecord(kind, value);
+        }
+        try {
+            JSValue result = context.getVirtualMachine().executeGenerator(generatorState);
+            if (generatorState.isCompleted()) {
+                return completeReturnWithoutResume(result);
+            }
+            state = State.SUSPENDED_YIELD;
+            return suspendedResult(result);
+        } catch (RuntimeException e) {
+            state = State.COMPLETED;
+            generatorState.setCompleted(true);
+            if (!throwing) {
+                throw e;
+            }
+            if (!context.hasPendingException() && !(e instanceof JSVirtualMachineException)) {
+                context.setPendingException(value);
+            } else {
+                recordExecutionError(e);
+            }
+            return context.createIteratorResult(JSUndefined.INSTANCE, true);
+        }
+    }
+
+    private JSValue resumeNext(JSValue value) {
+        if (state == State.EXECUTING) {
+            context.throwTypeError("cannot invoke a running generator");
+            return JSUndefined.INSTANCE;
+        }
+
+        if (state == State.COMPLETED) {
+            return JSUndefined.INSTANCE;
+        }
+
+        state = State.EXECUTING;
+
+        if (generatorState != null) {
+            return nextBytecode(value);
+        } else {
+            return nextIterator();
+        }
+    }
+
+    /**
+     * Generator.prototype.return(value) Based on QuickJS js_generator_next with GEN_MAGIC_RETURN.
+     */
+    public JSObject returnMethod(JSValue value) {
+        return resumeAbrupt(JSGeneratorState.ResumeKind.RETURN, value == null ? JSUndefined.INSTANCE : value);
+    }
+
+    /**
+     * Step the intrinsic next for a synchronous iterator consumer. As in QuickJS JS_IteratorNext, only yield* can
+     * return an observable result object. Its done and value properties must be read after resuming the generator.
+     *
+     * @return the yielded value, or {@link JSIteratorHelper#ITERATOR_DONE} on completion or a pending exception
+     */
+    public JSStackValue step() {
+        JSValue value = resumeNext(JSUndefined.INSTANCE);
+        if (state != State.SUSPENDED_YIELD || context.hasPendingException()) {
+            return JSIteratorHelper.ITERATOR_DONE;
+        }
+        if (value instanceof JSObject result && isDelegating()) {
+            return JSIteratorHelper.stepValue(context, result);
+        }
+        return value;
+    }
+
+    private JSObject suspendedResult(JSValue value) {
+        if (value instanceof JSObject iteratorResult && isDelegating()) {
+            return iteratorResult;
+        }
+        return context.createIteratorResult(value, false);
+    }
+
+    /**
+     * Generator.prototype.throw(exception) Based on QuickJS js_generator_next with GEN_MAGIC_THROW.
+     */
+    public JSObject throwMethod(JSValue exception) {
+        return resumeAbrupt(JSGeneratorState.ResumeKind.THROW, exception);
+    }
+
+    @Override
+    public String toString() {
+        return "[object Generator]";
     }
 
     /**
      * Helper to create a generator from an array.
      */
     public static JSGenerator fromArray(JSContext context, JSArray array) {
-        final int[] index = {0};
-        return new JSGenerator(context, () -> {
-            if (index[0] < array.getLength()) {
-                JSValue value = array.get(index[0]++);
-                return JSIterator.IteratorResult.of(context, value);
-            }
-            return JSIterator.IteratorResult.done(context);
-        });
+        return new JSGenerator(context, JSIterator.arrayValues(context, array));
     }
 
     /**
@@ -69,101 +265,16 @@ public final class JSGenerator extends JSObject {
     }
 
     /**
-     * Create an iterator result object: { value: any, done: boolean }
+     * Generator state matching QuickJS JSGeneratorStateEnum.
      */
-    private JSObject createIteratorResult(JSValue value, boolean isDone) {
-        JSObject result = context.createJSObject();
-        result.set("value", value);
-        result.set("done", JSBoolean.valueOf(isDone));
-        return result;
-    }
-
-    /**
-     * Get the current state of the generator.
-     */
-    public GeneratorState getState() {
-        return state;
-    }
-
-    /**
-     * Generator.prototype.next(value)
-     * ES2020 25.5.1.2
-     * Resumes execution and returns the next yielded value.
-     */
-    public JSObject next(JSValue value) {
-        if (state == GeneratorState.COMPLETED) {
-            return createIteratorResult(returnValue, true);
-        }
-
-        if (done) {
-            state = GeneratorState.COMPLETED;
-            return createIteratorResult(returnValue, true);
-        }
-
-        state = GeneratorState.EXECUTING;
-
-        JSIterator.IteratorResult result = iteratorFunction.next();
-
-        if (result.done) {
-            done = true;
-            state = GeneratorState.COMPLETED;
-            returnValue = result.value;
-            return createIteratorResult(result.value, true);
-        } else {
-            state = GeneratorState.SUSPENDED_YIELD;
-            return createIteratorResult(result.value, false);
-        }
-    }
-
-    /**
-     * Generator.prototype.return(value)
-     * ES2020 25.5.1.3
-     * Finishes the generator and returns the given value.
-     */
-    public JSObject returnMethod(JSValue value) {
-        if (state == GeneratorState.COMPLETED) {
-            return createIteratorResult(returnValue, true);
-        }
-
-        done = true;
-        state = GeneratorState.COMPLETED;
-        returnValue = value != null ? value : JSUndefined.INSTANCE;
-        return createIteratorResult(returnValue, true);
-    }
-
-    /**
-     * Generator.prototype.throw(exception)
-     * ES2020 25.5.1.4
-     * Throws an exception into the generator.
-     * Simplified: just completes the generator with the exception.
-     */
-    public JSObject throwMethod(JSValue exception) {
-        if (state == GeneratorState.COMPLETED) {
-            // Generator already completed, re-throw the exception
-            throw new RuntimeException("Uncaught exception in generator: " + exception);
-        }
-
-        done = true;
-        state = GeneratorState.COMPLETED;
-
-        // In a full implementation, this would resume the generator
-        // at the current yield point and throw the exception there.
-        // For simplicity, we just complete the generator.
-        throw new RuntimeException("Exception thrown into generator: " + exception);
-    }
-
-    @Override
-    public String toString() {
-        return "[object Generator]";
-    }
-
-    /**
-     * Generator state.
-     */
-    public enum GeneratorState {
-        SUSPENDED_START,    // Created but not yet started
-        SUSPENDED_YIELD,    // Suspended at a yield expression
-        EXECUTING,          // Currently running
-        COMPLETED           // Finished execution
+    public enum State {
+        /** Finished execution */
+        COMPLETED,
+        /** Currently running */
+        EXECUTING,
+        /** Created but not yet started */
+        SUSPENDED_START,
+        /** Suspended at a yield expression */
+        SUSPENDED_YIELD
     }
 }

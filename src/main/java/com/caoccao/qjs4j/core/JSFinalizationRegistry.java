@@ -16,149 +16,62 @@
 
 package com.caoccao.qjs4j.core;
 
+import com.caoccao.qjs4j.exceptions.JSErrorException;
+import com.caoccao.qjs4j.exceptions.JSException;
+import com.caoccao.qjs4j.exceptions.JSVirtualMachineException;
+
 import java.lang.ref.PhantomReference;
+import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
+import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Represents a FinalizationRegistry object in JavaScript.
- * Based on ES2021 FinalizationRegistry specification.
+ * Represents a FinalizationRegistry object in JavaScript. Based on QuickJS JS_CLASS_FINALIZATION_REGISTRY
+ * implementation.
  * <p>
- * FinalizationRegistry allows you to register cleanup callbacks that are
- * called when registered objects are garbage collected.
+ * FinalizationRegistry allows you to register cleanup callbacks that are called when registered objects are garbage
+ * collected.
  * <p>
- * Key characteristics:
- * - Register objects with associated held values
- * - Cleanup callback is called with the held value when object is collected
- * - Optional unregister token for manual cleanup removal
- * - Callbacks run in microtasks after garbage collection
- * - Part of the WeakRefs proposal (ES2021)
+ * Prototype methods (register, unregister) are defined on the prototype in JSGlobalObject, not on each instance.
  */
 public final class JSFinalizationRegistry extends JSObject {
     public static final String NAME = "FinalizationRegistry";
     private final JSFunction cleanupCallback;
-    private final Thread cleanupThread;
     private final JSContext context;
-    private final ReferenceQueue<JSObject> referenceQueue;
-    private final Map<PhantomReference<JSObject>, RegistrationRecord> registrations;
-    private final Map<JSValue, PhantomReference<JSObject>> unregisterTokenMap;
-    private volatile boolean running;
+    private final ReferenceQueue<Object> referenceQueue;
+    private final Map<PhantomReference<Object>, RegistrationRecord> registrations;
 
     /**
      * Create a new FinalizationRegistry.
      *
-     * @param context         The execution context
-     * @param cleanupCallback Callback function called with held values
+     * @param context
+     *            The execution context
+     * @param cleanupCallback
+     *            Callback function called with held values
      */
     public JSFinalizationRegistry(JSContext context, JSFunction cleanupCallback) {
-        super();
+        super(context);
         this.cleanupCallback = cleanupCallback;
         this.context = context;
         this.referenceQueue = new ReferenceQueue<>();
-        this.registrations = new ConcurrentHashMap<>();
-        this.unregisterTokenMap = new ConcurrentHashMap<>();
-        this.running = true;
-
-        // Start cleanup thread to monitor the reference queue
-        this.cleanupThread = new Thread(this::cleanupLoop, "FinalizationRegistry-Cleanup");
-        this.cleanupThread.setDaemon(true);
-        this.cleanupThread.start();
-
-        // Add register() method
-        this.set("register", new JSNativeFunction("register", 2, (childContext, thisArg, args) -> {
-            if (args.length < 2) {
-                return childContext.throwTypeError("FinalizationRegistry.register requires target and heldValue");
-            }
-
-            JSValue target = args[0];
-            JSValue heldValue = args[1];
-            JSValue unregisterToken = args.length > 2 ? args[2] : null;
-
-            if (!(target instanceof JSObject targetObj)) {
-                return childContext.throwTypeError("FinalizationRegistry target must be an object");
-            }
-
-            // Cannot register the same object as target and unregister token
-            if (unregisterToken != null && target == unregisterToken) {
-                return childContext.throwTypeError("Target and unregister token cannot be the same object");
-            }
-
-            register(targetObj, heldValue, unregisterToken);
-            return JSUndefined.INSTANCE;
-        }));
-
-        // Add unregister() method
-        this.set("unregister", new JSNativeFunction("unregister", 1, (childContext, thisArg, args) -> {
-            if (args.length == 0) {
-                return childContext.throwTypeError("FinalizationRegistry.unregister requires unregisterToken");
-            }
-
-            JSValue unregisterToken = args[0];
-            boolean removed = unregister(unregisterToken);
-            return JSBoolean.valueOf(removed);
-        }));
-    }
-
-    public static JSObject create(JSContext context, JSValue... args) {
-        // FinalizationRegistry requires exactly 1 argument: cleanupCallback
-        if (args.length == 0) {
-            return context.throwTypeError("FinalizationRegistry constructor requires a cleanup callback");
-        }
-        if (!(args[0] instanceof JSFunction callback)) {
-            return context.throwTypeError("FinalizationRegistry cleanup callback must be a function");
-        }
-        JSObject jsObject = new JSFinalizationRegistry(context, callback);
-        context.transferPrototype(jsObject, NAME);
-        return jsObject;
+        this.registrations = new HashMap<>();
+        context.registerFinalizationRegistry(this);
     }
 
     /**
-     * Cleanup loop that monitors the reference queue.
-     * Runs in a background thread.
+     * Enqueue every current registration as though its target had been collected, so that the next
+     * {@link #pollCleanups()} runs its cleanup. Tests drive the cleanup path through this rather than waiting on the
+     * collector, which {@code System.gc()} does not oblige to enqueue anything.
      */
-    private void cleanupLoop() {
-        while (running) {
-            try {
-                // Wait for a reference to be enqueued (blocking)
-                PhantomReference<?> ref = (PhantomReference<?>) referenceQueue.remove();
-
-                // Get the registration record
-                RegistrationRecord record = registrations.remove(ref);
-
-                if (record != null) {
-                    // Remove from unregister token map
-                    if (record.unregisterToken != null) {
-                        unregisterTokenMap.remove(record.unregisterToken);
-                    }
-
-                    // Call cleanup callback as a microtask
-                    context.enqueueMicrotask(() -> {
-                        try {
-                            cleanupCallback.call(context, JSUndefined.INSTANCE,
-                                    new JSValue[]{record.heldValue});
-                        } catch (Exception e) {
-                            // Cleanup callback errors should not crash the program
-                            System.err.println("FinalizationRegistry cleanup error: " + e.getMessage());
-                        }
-                    });
-                }
-
-                // Clear the phantom reference
-                ref.clear();
-            } catch (InterruptedException e) {
-                // Thread interrupted, exit loop
-                break;
-            } catch (Exception e) {
-                // Log error but continue running
-                System.err.println("FinalizationRegistry cleanup loop error: " + e.getMessage());
-            }
+    void enqueueAllRegistrations() {
+        for (PhantomReference<Object> reference : registrations.keySet()) {
+            reference.enqueue();
         }
     }
 
     /**
-     * Get the number of active registrations.
-     * For debugging/testing purposes.
+     * Get the number of active registrations. For debugging/testing purposes.
      *
      * @return The number of registered objects
      */
@@ -167,36 +80,48 @@ public final class JSFinalizationRegistry extends JSObject {
     }
 
     /**
-     * Register an object for finalization.
-     * ES2021 FinalizationRegistry.prototype.register()
-     *
-     * @param target          The object to monitor
-     * @param heldValue       Value passed to cleanup callback
-     * @param unregisterToken Optional token for manual unregistration
+     * Poll the reference queue for collected targets and invoke cleanup callbacks. Called lazily from
+     * processMicrotasks() and runtime.gc() — no background thread needed.
      */
-    public void register(JSObject target, JSValue heldValue, JSValue unregisterToken) {
-        // Create phantom reference to track when target is collected
-        PhantomReference<JSObject> phantomRef = new PhantomReference<>(target, referenceQueue);
-
-        // Store registration
-        RegistrationRecord record = new RegistrationRecord(heldValue, unregisterToken);
-        registrations.put(phantomRef, record);
-
-        // Store unregister token mapping if provided
-        if (unregisterToken != null) {
-            unregisterTokenMap.put(unregisterToken, phantomRef);
+    public void pollCleanups() {
+        Reference<?> ref;
+        while ((ref = referenceQueue.poll()) != null) {
+            RegistrationRecord record = registrations.remove(ref);
+            if (record != null) {
+                try {
+                    cleanupCallback.call(context, JSUndefined.INSTANCE, record.heldValue);
+                    if (context.hasPendingException()) {
+                        context.recordMicrotaskFailure(new JSException(context.takePendingException()));
+                    }
+                } catch (JSException | JSVirtualMachineException | JSErrorException e) {
+                    // A cleanup callback that throws is reported like a failing microtask, and the remaining
+                    // cleanups still run. An engine defect propagates.
+                    context.recordMicrotaskFailure(e);
+                }
+            }
+            ref.clear();
         }
     }
 
     /**
-     * Stop the cleanup thread and clear all registrations.
-     * Called when the registry is no longer needed.
+     * Register a target for finalization. Called by FinalizationRegistryPrototype.register() after validation. Target
+     * can be a JSObject or a non-registered JSSymbol (CanBeHeldWeakly).
+     *
+     * @param target
+     *            The value to monitor (JSObject or JSSymbol)
+     * @param heldValue
+     *            Value passed to cleanup callback
+     * @param unregisterToken
+     *            Optional token for manual unregistration (null if none)
      */
-    public void shutdown() {
-        running = false;
-        cleanupThread.interrupt();
-        registrations.clear();
-        unregisterTokenMap.clear();
+    public void register(JSValue target, JSValue heldValue, JSValue unregisterToken) {
+        // Create phantom reference to track when target is collected
+        // Both JSObject and JSSymbol are Java objects that can be tracked by PhantomReference
+        PhantomReference<Object> phantomRef = new PhantomReference<>(target, referenceQueue);
+
+        // Store registration
+        RegistrationRecord record = new RegistrationRecord(heldValue, unregisterToken);
+        registrations.put(phantomRef, record);
     }
 
     @Override
@@ -205,19 +130,36 @@ public final class JSFinalizationRegistry extends JSObject {
     }
 
     /**
-     * Unregister an object using its unregister token.
-     * ES2021 FinalizationRegistry.prototype.unregister()
+     * Unregister all entries matching the given token. Following QuickJS behavior, removes ALL entries with matching
+     * token, not just the first one. Called by FinalizationRegistryPrototype.unregister() after validation.
      *
-     * @param unregisterToken The token provided during registration
-     * @return True if a registration was removed
+     * @param unregisterToken
+     *            The token provided during registration
+     * @return True if at least one registration was removed
      */
     public boolean unregister(JSValue unregisterToken) {
-        PhantomReference<JSObject> phantomRef = unregisterTokenMap.remove(unregisterToken);
-        if (phantomRef != null) {
-            registrations.remove(phantomRef);
-            return true;
+        boolean removed = false;
+        var iterator = registrations.entrySet().iterator();
+        while (iterator.hasNext()) {
+            var entry = iterator.next();
+            RegistrationRecord record = entry.getValue();
+            if (record.unregisterToken != null && record.unregisterToken == unregisterToken) {
+                iterator.remove();
+                entry.getKey().clear();
+                removed = true;
+            }
         }
-        return false;
+        return removed;
+    }
+
+    public static JSObject create(JSContext context, JSValue... args) {
+        JSValue cbArg = JSValue.argumentOrUndefined(args, 0);
+        if (!(cbArg instanceof JSFunction callback)) {
+            return context.throwTypeError("argument must be a function");
+        }
+        JSObject jsObject = new JSFinalizationRegistry(context, callback);
+        context.transferPrototype(jsObject, NAME);
+        return jsObject;
     }
 
     /**

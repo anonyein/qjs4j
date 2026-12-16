@@ -16,76 +16,37 @@
 
 package com.caoccao.qjs4j.core;
 
+import com.caoccao.qjs4j.exceptions.JSSyntaxErrorException;
 import com.caoccao.qjs4j.regexp.RegExpBytecode;
 import com.caoccao.qjs4j.regexp.RegExpCompiler;
 import com.caoccao.qjs4j.regexp.RegExpEngine;
+import com.caoccao.qjs4j.regexp.RegExpFlags;
 
 /**
- * Represents a JavaScript RegExp object.
- * Uses QuickJS-based regex compiler and execution engine.
+ * Represents a JavaScript RegExp object. Uses QuickJS-based regex compiler and execution engine.
  */
-public final class JSRegExp extends JSObject {
+public final class JSRegExp extends JSObject implements RegExpFlags {
     public static final String NAME = "RegExp";
-    private final RegExpBytecode bytecode;
-    private final RegExpEngine engine;
-    private final String flags;
-    private final String pattern;
+    private RegExpBytecode bytecode;
+    private RegExpEngine engine;
+    private String flags;
+    private String pattern;
 
     /**
      * Create a RegExp with pattern and flags.
      */
-    public JSRegExp(String pattern, String flags) {
-        super();
-        this.pattern = pattern != null ? pattern : "";
-        this.flags = flags != null ? flags : "";
+    public JSRegExp(JSContext context, String pattern, String flags) {
+        super(context);
+        initialize(pattern, flags);
 
-        // Compile the pattern to bytecode
-        try {
-            RegExpCompiler compiler = new RegExpCompiler();
-            this.bytecode = compiler.compile(this.pattern, this.flags);
-            this.engine = new RegExpEngine(bytecode);
-        } catch (Exception e) {
-            throw new RuntimeException("Invalid regular expression: " + e.getMessage(), e);
-        }
-
-        // Set properties
-        this.set("source", new JSString(this.pattern));
-        this.set("flags", new JSString(this.flags));
-        this.set("global", JSBoolean.valueOf(this.flags.contains("g")));
-        this.set("ignoreCase", JSBoolean.valueOf(this.flags.contains("i")));
-        this.set("multiline", JSBoolean.valueOf(this.flags.contains("m")));
-        this.set("dotAll", JSBoolean.valueOf(this.flags.contains("s")));
-        this.set("unicode", JSBoolean.valueOf(this.flags.contains("u")));
-        this.set("sticky", JSBoolean.valueOf(this.flags.contains("y")));
-        this.set("lastIndex", new JSNumber(0));
+        // Per spec, lastIndex is an own data property:
+        // writable, non-enumerable, non-configurable.
+        this.defineProperty(JSPropertyKey.LAST_INDEX, JSNumber.of(0), JSPropertyDescriptor.DataState.Writable);
     }
 
-    public static JSObject create(JSContext context, JSValue... args) {
-        String pattern = "";
-        String flags = "";
-        if (args.length > 0) {
-            // First argument is the pattern
-            JSValue patternArg = args[0];
-            if (patternArg instanceof JSRegExp existingRegExp) {
-                // Copy from existing RegExp
-                pattern = existingRegExp.getPattern();
-                flags = args.length > 1 && !(args[1] instanceof JSUndefined)
-                        ? JSTypeConversions.toString(context, args[1]).value()
-                        : existingRegExp.getFlags();
-            } else if (!(patternArg instanceof JSUndefined)) {
-                pattern = JSTypeConversions.toString(context, patternArg).value();
-                if (args.length > 1 && !(args[1] instanceof JSUndefined)) {
-                    flags = JSTypeConversions.toString(context, args[1]).value();
-                }
-            }
-        }
-        try {
-            JSObject jsObject = new JSRegExp(pattern, flags);
-            context.transferPrototype(jsObject, NAME);
-            return jsObject;
-        } catch (Exception e) {
-            return context.throwSyntaxError("Invalid regular expression: " + e.getMessage());
-        }
+    @Override
+    public int flags() {
+        return bytecode == null ? 0 : bytecode.flags();
     }
 
     /**
@@ -127,29 +88,160 @@ public final class JSRegExp extends JSObject {
         return pattern;
     }
 
-    /**
-     * Check if global flag is set.
-     */
-    public boolean isGlobal() {
-        return flags.contains("g");
+    private void initialize(String pattern, String flags) {
+        String nextPattern = pattern != null ? pattern : "";
+        String rawFlags = flags != null ? flags : "";
+
+        RegExpCompiler compiler = new RegExpCompiler(getContext().getUnicodePropertyResolver());
+        RegExpBytecode nextBytecode = compiler.compile(nextPattern, rawFlags);
+        RegExpEngine nextEngine = new RegExpEngine(nextBytecode,
+                getContext().getRuntime().getOptions().getRegExpBacktrackLimit());
+        String nextFlags = nextBytecode.flagsToString();
+
+        // Update internal slots only after successful compilation.
+        this.pattern = nextPattern;
+        this.bytecode = nextBytecode;
+        this.engine = nextEngine;
+        this.flags = nextFlags;
+
     }
 
     /**
-     * Check if sticky flag is set.
+     * Check if unicodeSets flag is set.
      */
-    public boolean isSticky() {
-        return flags.contains("y");
+    public boolean isUnicodeSets() {
+        return bytecode != null && bytecode.hasUnicodeSets();
+    }
+
+    /**
+     * Reinitialize this RegExp in-place (AnnexB RegExp.prototype.compile).
+     */
+    public void reinitialize(String pattern, String flags) {
+        initialize(pattern, flags);
+        // The caller resets lastIndex after compilation since that property can be non-writable.
     }
 
     /**
      * Set lastIndex property.
      */
     public void setLastIndex(int index) {
-        set("lastIndex", new JSNumber(index));
+        set("lastIndex", JSNumber.of(index));
     }
 
     @Override
     public String toString() {
         return "JSRegExp[/" + pattern + "/" + flags + "]";
     }
+
+    public static JSValue create(JSContext context, JSValue... args) {
+        JSValue[] rawArgs = extractRawArgs(context, args);
+        if (rawArgs == null) {
+            if (context.hasPendingException()) {
+                return JSUndefined.INSTANCE;
+            }
+            return context.throwTypeError("Invalid RegExp");
+        }
+        return createFromRawArgs(context, rawArgs[0], rawArgs[1]);
+    }
+
+    /**
+     * ES2024 22.2.3.1 steps 7-10: ToString the raw args and compile the RegExp. Called AFTER RegExpAlloc (prototype
+     * resolution).
+     */
+    public static JSValue createFromRawArgs(JSContext context, JSValue patternValue, JSValue flagsValue) {
+        String pattern = "";
+        String flags = "";
+        if (!(patternValue instanceof JSUndefined)) {
+            pattern = JSTypeConversions.toJavaString(context, patternValue);
+            if (context.hasPendingException()) {
+                return JSUndefined.INSTANCE;
+            }
+        }
+        if (!(flagsValue instanceof JSUndefined)) {
+            flags = JSTypeConversions.toJavaString(context, flagsValue);
+            if (context.hasPendingException()) {
+                return JSUndefined.INSTANCE;
+            }
+        }
+
+        try {
+            return context.createJSRegExp(pattern, flags);
+        } catch (RegExpCompiler.RegExpSyntaxException | JSSyntaxErrorException e) {
+            return context.throwSyntaxError(describeSyntaxError(pattern, flags, e));
+        }
+    }
+
+    /**
+     * V8's message for a pattern or flags the RegExp constructor rejects:
+     * {@code Invalid regular expression: /pattern/flags: reason}, or
+     * {@code Invalid flags supplied to RegExp constructor 'flags'}. Both include the flags.
+     *
+     * @param pattern
+     *            the pattern source
+     * @param flags
+     *            the flags
+     * @param failure
+     *            the compiler's exception
+     * @return the message
+     */
+    public static String describeSyntaxError(String pattern, String flags, Exception failure) {
+        String reason = failure.getMessage();
+        if ("Invalid regular expression flags".equals(reason)) {
+            return "Invalid flags supplied to RegExp constructor '" + flags + "'";
+        }
+        return "Invalid regular expression: /" + pattern + "/" + flags + ": " + reason;
+    }
+
+    /**
+     * ES2024 22.2.3.1 steps 4-5: Extract raw pattern/flags values from arguments. This must be called BEFORE
+     * RegExpAlloc (prototype resolution) per spec ordering. Returns [patternValue, flagsValue] as raw JSValues (not yet
+     * ToString'd).
+     */
+    public static JSValue[] extractRawArgs(JSContext context, JSValue[] args) {
+        JSValue patternArg = JSValue.argumentOrUndefined(args, 0);
+        JSValue flagsArg = JSValue.argumentOrUndefined(args, 1);
+
+        // ES2024 22.2.3.1 step 1: Always call IsRegExp first (may access @@match).
+        boolean patternIsRegExp = JSTypeChecking.isRegExp(context, patternArg) == 1;
+        if (context.hasPendingException()) {
+            return null;
+        }
+
+        JSValue patternValue;
+        JSValue flagsValue;
+
+        if (patternArg instanceof JSRegExp patternRegExp) {
+            // ES2024 22.2.3.1 step 4: pattern has [[RegExpMatcher]] internal slot
+            // Use internal slots directly, NOT property getters
+            patternValue = new JSString(patternRegExp.getPattern());
+            if (flagsArg instanceof JSUndefined) {
+                flagsValue = new JSString(patternRegExp.getFlags());
+            } else {
+                flagsValue = flagsArg;
+            }
+        } else if (patternIsRegExp) {
+            // ES2024 22.2.3.1 step 5: patternIsRegExp but no [[RegExpMatcher]]
+            if (!(patternArg instanceof JSObject patternObject)) {
+                return context.rejectTypeError("Invalid RegExp pattern");
+            }
+            patternValue = patternObject.get(JSPropertyKey.fromString("source"));
+            if (context.hasPendingException()) {
+                return null;
+            }
+            if (flagsArg instanceof JSUndefined) {
+                flagsValue = patternObject.get(JSPropertyKey.fromString("flags"));
+                if (context.hasPendingException()) {
+                    return null;
+                }
+            } else {
+                flagsValue = flagsArg;
+            }
+        } else {
+            patternValue = patternArg instanceof JSUndefined ? JSString.EMPTY : patternArg;
+            flagsValue = flagsArg instanceof JSUndefined ? JSString.EMPTY : flagsArg;
+        }
+
+        return new JSValue[]{patternValue, flagsValue};
+    }
+
 }

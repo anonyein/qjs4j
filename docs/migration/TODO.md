@@ -1,0 +1,96 @@
+# qjs4j TODO
+
+This document tracks remaining features, known bugs, and planned enhancements for qjs4j.
+
+**Last Updated**: 2026-10-10
+
+## Not Yet Implemented
+
+No pending medium-priority built-in object gaps are currently tracked.
+
+---
+
+## Opcode Migration Status
+
+**Summary**: High, medium, and low-priority opcode migration is complete.
+
+### High Priority Opcodes (Core Functionality)
+- Completed on 2026-02-10.
+
+### Medium Priority Opcodes (Enhanced Functionality)
+- Completed on 2026-02-10.
+
+### Low Priority Opcodes (Optimizations)
+- Completed on 2026-02-10 (includes SHORT_OPCODES 179-244, `DEC_LOC`/`INC_LOC`/`ADD_LOC`, `NOP`, and `GET_ARRAY_EL3`).
+
+**Reference**: [OPCODE_IMPLEMENTATION_STATUS.md](OPCODE_IMPLEMENTATION_STATUS.md)
+
+---
+
+## Test Coverage Gaps
+
+### Tests Needing Implementation
+From [TEST262_PLAN.md](TEST262_PLAN.md) (the Test262 runner itself is integrated: `test262*` Gradle
+tasks, a pinned suite revision and time zone, and the CI `test262` job):
+- Async iteration integration tests (for-await-of with various iterables)
+- Break/continue in nested for-await-of loops
+- Error handling in async iteration
+
+From [ASYNC_AWAIT_ENHANCEMENTS.md](archive/ASYNC_AWAIT_ENHANCEMENTS.md):
+- Destructuring patterns in for-of loops (`for (const {x, y} of items)`)
+- Full promise awaiting in async loops
+
+---
+
+## Documentation TODOs
+
+- [ ] Document JavaScript-Java value conversion patterns
+- [ ] Add troubleshooting guide for common issues
+- [ ] Create performance benchmarking guide
+
+---
+
+## Known Divergences from V8
+
+Open after the 2026-10 code review; each was checked against V8 and is either deferred or a
+deliberate limit.
+
+- An async generator's `return()` at a `yield` can run its `finally` one microtask early.
+- `Intl`: unit names are translated for English only; component date patterns follow CLDR
+  skeletons on JDK 19+ and the date styles on JDK 17/18; the JDK's CLDR version differs from V8's
+  ICU data.
+- `Function.prototype.caller`/`arguments` keep the specification's `%ThrowTypeError%` accessors
+  (test262 checks their identity), where V8 15 uses its own accessor functions.
+- `JSON.parse` error messages and `console` string quoting/layout differ from V8's wording.
+- `super()` with a non-constructor parent and `Reflect.construct` with a non-constructor target
+  report QuickJS-style messages, not V8's `Super constructor … is not a constructor`.
+- An `await using` disposer that throws without awaiting is called once, as DisposeResources
+  specifies. When a null `await using` resource is still to be awaited and a `using` resource
+  follows in disposal order, V8 15.8 calls the throwing disposer a second time and throws a
+  `SuppressedError` of its error suppressing itself; its `AsyncDisposableStack` calls it once.
+
+
+---
+
+## Implementation Recommendations
+
+### Phase 4: Advanced Features
+1. Advanced Intl APIs (Segmenter, DisplayNames, full option coverage)
+- AsyncDisposableStack and explicit resource management are implemented (including `using` / `await using` scope disposal semantics).
+
+### Phase 5: Optimizations
+1. Performance profiling and optimization
+2. Test262 conformance improvements
+
+---
+
+## References
+
+- [FEATURES.md](FEATURES.md) - Complete feature implementation status
+- [MIGRATION_STATUS.md](MIGRATION_STATUS.md) - Migration progress from QuickJS C
+- [OPCODE_IMPLEMENTATION_STATUS.md](OPCODE_IMPLEMENTATION_STATUS.md) - Bytecode instruction coverage
+- [TESTING_NOTES.md](archive/TESTING_NOTES.md) - Known test issues
+- [TEST262_PLAN.md](TEST262_PLAN.md) - ECMAScript conformance test runner plan
+- [ASYNC_AWAIT_ENHANCEMENTS.md](archive/ASYNC_AWAIT_ENHANCEMENTS.md) - Async/await implementation details
+- [PRIVATE_FIELDS_IMPLEMENTATION.md](archive/PRIVATE_FIELDS_IMPLEMENTATION.md) - Class features status
+- [ASYNC_DISPOSABLE_STACK_PLAN.md](archive/ASYNC_DISPOSABLE_STACK_PLAN.md) - Planned ES2024 feature

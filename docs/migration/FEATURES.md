@@ -43,6 +43,7 @@ This document provides a comprehensive list of all JavaScript features implement
 - **Logical**: &&, ||, !, ??
 - **Bitwise**: &, |, ^, ~, <<, >>, >>>
 - **Comparison**: ==, !=, ===, !==, <, >, <=, >=
+- **Abstract equality semantics**: Nullish comparisons do not coerce ordinary objects
 - **Assignment**: =, +=, -=, *=, /=, %=, etc.
 - **Logical assignment**: &&=, ||=, ??= (ES2021)
 - **Unary**: typeof, delete, void, +, -, ++, --
@@ -59,7 +60,7 @@ This document provides a comprehensive list of all JavaScript features implement
 ## ES2015+ Features ✅
 
 ### Symbol (ES2015)
-- **Well-known symbols** (all 13):
+- **Well-known symbols** (all 15):
   - Symbol.iterator - Default iterator
   - Symbol.asyncIterator - Async iterator (ES2018)
   - Symbol.toStringTag - Object.prototype.toString customization
@@ -73,6 +74,8 @@ This document provides a comprehensive list of all JavaScript features implement
   - Symbol.split - String.prototype.split behavior
   - Symbol.species - Constructor for derived objects
   - Symbol.unscopables - With statement exclusions
+  - Symbol.dispose - Explicit resource cleanup hook (ES2024)
+  - Symbol.asyncDispose - Async explicit resource cleanup hook (ES2024)
 - **Symbol registry**: Symbol.for(), Symbol.keyFor()
 - **Symbol.prototype**: toString(), valueOf(), description
 
@@ -93,11 +96,31 @@ This document provides a comprehensive list of all JavaScript features implement
   - Promise.any() - ES2021
   - Promise.resolve() - ES2015
   - Promise.reject() - ES2015
+  - Promise.try() - QuickJS extension
   - Promise.withResolvers() - ES2024
 - **Microtask integration**: Proper microtask queue timing
 
+### ShadowRealm (TC39 Proposal / Test262) ✅
+- **Status**: Implemented for test262 compatibility (QuickJS does not implement `ShadowRealm`)
+- **Constructor**: `new ShadowRealm()`
+- **Prototype methods**:
+  - `evaluate(sourceText)`
+  - `importValue(specifier, exportName)` (current test262-covered behavior)
+- **Cross-realm semantics**:
+  - Callable values are wrapped when crossing realms
+  - Non-callable objects are rejected
+  - Other-realm runtime errors are wrapped into caller-realm `TypeError`
+  - Caller-side syntax / validation errors use caller-realm errors
+- **Runtime gate**:
+  - Disabled by default
+  - Enable with `new JSRuntime(new JSRuntimeOptions().setShadowRealmEnabled(true))`
+  - Test262 harness enables it explicitly
+
 ### Iterators & Generators (ES2015)
 - **Iterator protocol**: Symbol.iterator, next(), {value, done}
+- **Iterator constructor**: global `Iterator`, abstract construction checks
+- **Iterator static methods**: `Iterator.from()`, `Iterator.concat()`
+- **Iterator helper methods**: `drop()`, `filter()`, `flatMap()`, `map()`, `take()`, `every()`, `find()`, `forEach()`, `some()`, `reduce()`, `toArray()`
 - **Generator functions**: function* syntax
 - **yield expressions**: yield, yield*
 - **Generator methods**: next(), return(), throw()
@@ -116,8 +139,8 @@ This document provides a comprehensive list of all JavaScript features implement
 ### Template Literals (ES2015)
 - **String interpolation**: `Hello ${name}`
 - **Multi-line strings**: Backtick strings with newlines
-- **Tagged templates**: tag`template ${expr}` - **Not yet implemented**
-- **Raw strings**: String.raw - **Not yet implemented**
+- **Tagged templates**: tag`template ${expr}` with per-call-site cached frozen template objects
+- **Raw strings**: String.raw
 
 ### Destructuring (ES2015)
 - **Array destructuring**: const [a, b] = arr
@@ -164,6 +187,7 @@ This document provides a comprehensive list of all JavaScript features implement
 
 ### Number
 - **Parsing**: parseInt, parseFloat
+- **Numeric separators in literals**: `1_000_000`, `0b1010_1010`, `0o755`, `0xAB_CD`, `123_456n`
 - **Testing**: isNaN, isFinite, isInteger, isSafeInteger
 - **Formatting**: toFixed, toPrecision, toExponential, toString
 - **Constants**: MAX_VALUE, MIN_VALUE, EPSILON, MAX_SAFE_INTEGER, MIN_SAFE_INTEGER
@@ -173,17 +197,32 @@ This document provides a comprehensive list of all JavaScript features implement
 - **Constructor**: Boolean() type conversion
 
 ### Date
-- **Constructor**: new Date() with current time
-- **Parsing**: Date.parse()
-- **Instance methods**: getTime, setTime, toISOString, toJSON
-- **Get methods**: getFullYear, getMonth, getDate, getHours, getMinutes, getSeconds, getMilliseconds
-- **Set methods**: setFullYear, setMonth, setDate, setHours, setMinutes, setSeconds, setMilliseconds
+- **Constructor**: `Date()` function behavior and `new Date(...)` argument handling aligned with QuickJS semantics
+- **Static methods**: `Date.now()`, `Date.parse()`, `Date.UTC()`
+- **String methods**: `toString()`, `toUTCString()`, `toGMTString()`, `toISOString()`, `toDateString()`, `toTimeString()`, `toLocaleString()`, `toLocaleDateString()`, `toLocaleTimeString()`
+- **Get methods**: full local and UTC getter set (`getYear`, `getFullYear`, `getMonth`, `getDate`, `getDay`, `getHours`, `getMinutes`, `getSeconds`, `getMilliseconds`, `getTimezoneOffset` and UTC counterparts)
+- **Set methods**: full local and UTC setter set (`setTime`, `setYear`, `setFullYear`, `setMonth`, `setDate`, `setHours`, `setMinutes`, `setSeconds`, `setMilliseconds` and UTC counterparts)
+
+### Internationalization (Intl)
+- **Namespace**: `Intl` global object with `getCanonicalLocales()`
+- **Intl.DateTimeFormat**: constructor, `format()`, `resolvedOptions()`, `supportedLocalesOf()`
+- **Intl.NumberFormat**: constructor, `format()`, `resolvedOptions()`, `supportedLocalesOf()`
+- **Intl.Collator**: constructor, `compare()`, `resolvedOptions()`, `supportedLocalesOf()`
+- **Intl.PluralRules**: constructor, `select()`, `resolvedOptions()`, `supportedLocalesOf()`
+- **Intl.RelativeTimeFormat**: constructor, `format()`, `resolvedOptions()`, `supportedLocalesOf()`
+- **Intl.ListFormat**: constructor, `format()`, `resolvedOptions()`, `supportedLocalesOf()`
+- **Intl.Locale**: constructor (`new`), `toString()`, `baseName`, `language`, `script`, `region`
 
 ### RegExp
 - **Construction**: /pattern/flags, new RegExp(pattern, flags)
+- **Realm intrinsics**: Literals and species operations retain `%RegExp%` semantics when the global `RegExp` binding is replaced
 - **Methods**: exec, test
 - **String integration**: match, matchAll, search, replace, split
-- **Flags**: g (global), i (ignoreCase), m (multiline), s (dotAll), u (unicode), y (sticky)
+- **Flags**: g (global), i (ignoreCase), m (multiline), s (dotAll), u (unicode), y (sticky), d (hasIndices), v (unicodeSets)
+- **Named capture groups**: `(?<name>...)`, `\\k<name>`, and `match.groups`
+- **Match indices**: `d` flag with `match.indices` and `match.indices.groups`
+- **Unicode property escapes**: `\\p{...}`, `\\P{...}` with `u` / `v` flags, including `gc=`, `sc=`, `Script_Extensions=`
+- **Lookbehind assertions**: `(?<=...)`, `(?<!...)`
 
 ### Math
 - **Constants**: E, PI, LN2, LN10, LOG2E, LOG10E, SQRT1_2, SQRT2
@@ -191,7 +230,7 @@ This document provides a comprehensive list of all JavaScript features implement
 - **Exponential**: exp, log, log10, log2, log1p, expm1
 - **Power**: pow, sqrt, cbrt, hypot
 - **Trigonometric**: sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh
-- **Utility**: min, max, random, clz32, imul, fround
+- **Utility**: min, max, random, clz32, imul, fround, f16round, sumPrecise
 
 ### JSON
 - **Parsing**: JSON.parse() with reviver function
@@ -202,32 +241,40 @@ This document provides a comprehensive list of all JavaScript features implement
 ### Map (ES2015)
 - **Creation**: new Map(), new Map(iterable)
 - **Methods**: set, get, has, delete, clear
+- **QuickJS extensions**: getOrInsert(), getOrInsertComputed()
 - **Size**: size property
 - **Iteration**: keys(), values(), entries(), forEach()
 - **Insertion order**: Maintains insertion order
 - **SameValueZero**: Proper NaN and -0/+0 equality
+- **Metadata**: `Map[Symbol.species]`, `Map.prototype[Symbol.toStringTag]`
 - **ES2024**: Map.groupBy()
 
 ### Set (ES2015)
 - **Creation**: new Set(), new Set(iterable)
 - **Methods**: add, has, delete, clear
+- **Set operations**: isDisjointFrom(), isSubsetOf(), isSupersetOf(), intersection(), difference(), symmetricDifference(), union()
 - **Size**: size property
 - **Iteration**: keys(), values(), entries(), forEach()
 - **Insertion order**: Maintains insertion order
 - **SameValueZero**: Proper NaN and -0/+0 equality
+- **Metadata**: `Set[Symbol.species]`, `Set.prototype[Symbol.toStringTag]`
+- **QuickJS extension**: Set.groupBy()
 
 ### WeakMap (ES2015)
 - **Creation**: new WeakMap(), new WeakMap(iterable)
 - **Methods**: set, get, has, delete
+- **QuickJS extensions**: getOrInsert(), getOrInsertComputed()
 - **Weak references**: Automatic garbage collection
-- **Object keys only**: Only accepts object keys
+- **Key types**: Accepts objects and symbols
+- **Metadata**: `WeakMap.prototype[Symbol.toStringTag] = "WeakMap"`
 - **No iteration**: Cannot enumerate keys
 
 ### WeakSet (ES2015)
 - **Creation**: new WeakSet(), new WeakSet(iterable)
 - **Methods**: add, has, delete
 - **Weak references**: Automatic garbage collection
-- **Object values only**: Only accepts objects
+- **Value types**: Accepts objects and symbols
+- **Metadata**: `WeakSet.prototype[Symbol.toStringTag] = "WeakSet"`
 - **No iteration**: Cannot enumerate values
 
 ## Meta-programming ✅
@@ -239,6 +286,7 @@ This document provides a comprehensive list of all JavaScript features implement
 - **Function operations**: apply, construct
 - **Object testing**: isExtensible, preventExtensions
 - **Property definition**: defineProperty, getOwnPropertyDescriptor
+- **Metadata**: `Reflect[Symbol.toStringTag] = "Reflect"` (configurable)
 
 ### Proxy (ES2015)
 - **Construction**: new Proxy(target, handler)
@@ -258,8 +306,8 @@ This document provides a comprehensive list of all JavaScript features implement
 ### DataView (ES2015)
 - **Creation**: new DataView(buffer, byteOffset, byteLength)
 - **Properties**: buffer, byteLength, byteOffset
-- **Methods**: getInt8, getUint8, getInt16, getUint16, getInt32, getUint32, getFloat32, getFloat64
-- **Set methods**: setInt8, setUint8, setInt16, setUint16, setInt32, setUint32, setFloat32, setFloat64
+- **Methods**: getInt8, getUint8, getInt16, getUint16, getInt32, getUint32, getBigInt64, getBigUint64, getFloat16, getFloat32, getFloat64
+- **Set methods**: setInt8, setUint8, setInt16, setUint16, setInt32, setUint32, setBigInt64, setBigUint64, setFloat16, setFloat32, setFloat64
 - **Endianness**: Little-endian and big-endian support
 
 ### TypedArrays (ES2015)
@@ -387,8 +435,10 @@ This document provides a comprehensive list of all JavaScript features implement
 
 ### SharedArrayBuffer
 - **Shared memory**: Direct ByteBuffer for multi-threaded access
-- **Fixed-length**: Cannot be detached
+- **Detachment**: Cannot be detached
+- **Growable support**: `maxByteLength`, `growable`, `grow()`
 - **Methods**: slice() for copying byte ranges
+- **Constructor metadata**: `SharedArrayBuffer[Symbol.species]`
 - **Thread-safe**: Synchronization for concurrent access
 
 ### Atomics
@@ -404,6 +454,9 @@ This document provides a comprehensive list of all JavaScript features implement
 - **String.prototype.replaceAll**: Replace all occurrences
 - **Promise.any**: Fulfills when any promise fulfills
 - **WeakRef**: Weak references using Java WeakReference
+  - `WeakRef.prototype.deref()` on prototype
+  - `[Symbol.toStringTag] = "WeakRef"` (configurable)
+  - target types: objects and symbols
 - **FinalizationRegistry**: Cleanup callbacks on object collection
 
 ### ES2022
@@ -422,6 +475,10 @@ This document provides a comprehensive list of all JavaScript features implement
 - **Object.groupBy**: Group array elements into object
 - **Map.groupBy**: Group array elements into Map
 - **ArrayBuffer.prototype.detach**: Transfer ownership
+- **Explicit Resource Management**:
+  - `DisposableStack` and `AsyncDisposableStack`
+  - `Symbol.dispose` and `Symbol.asyncDispose`
+  - `using` and `await using` declaration syntax
 
 ## Partially Implemented 🚧
 
@@ -433,8 +490,11 @@ This document provides a comprehensive list of all JavaScript features implement
   - ✅ Parser: Full support for parsing private fields, methods, getters/setters in classes
   - ✅ Parser Tests: ClassParserTest with comprehensive test coverage
   - ✅ Compiler: Symbol creation, field initialization, and access compilation implemented
-  - ✅ Runtime: PropertyKey.fromSymbol() for symbol-based storage, all opcodes implemented in VM
-  - ✅ Tests: All private field tests passing including method access
+  - ✅ Runtime: JSPropertyKey.fromSymbol() for symbol-based storage, all opcodes implemented in VM
+  - ✅ Static private fields: `static #field` initialization and access
+  - ✅ Private methods: `#method()` and `static #method()` with private symbol-based access
+  - ✅ PRIVATE_IN operator: `#field in obj` for private brand / field presence checks
+  - ✅ Tests: Private field tests passing for instance + static scenarios
 
 - **Static class blocks**: static { }
   - ✅ AST: StaticBlock node as ClassElement
@@ -454,33 +514,14 @@ This document provides a comprehensive list of all JavaScript features implement
 
 ## Not Yet Implemented ⏳
 
-### Syntax Features
-- **Top-level await**: Module-level await
-
-### Built-in Objects
-- **Internationalization (Intl)**:
-  - Intl.DateTimeFormat
-  - Intl.NumberFormat
-  - Intl.Collator
-  - Intl.PluralRules
-  - Intl.RelativeTimeFormat
-  - Intl.ListFormat
-  - Intl.Locale
-
 ### Miscellaneous
-- **Regular expression features**:
-  - Named capture groups: (?<name>...)
-  - Unicode property escapes: \p{...}
-  - Lookbehind assertions: (?<=...), (?<!...)
-- **Binary & Octal numeric separators**: 0b1010_1010, 0o755
-- **Numeric separators**: 1_000_000
 
 ## Summary Statistics
 
 - **ES2015 (ES6) features**: 100% complete (all core features including for-of loops)
 - **ES2016-ES2024 features**: 90%+ complete
 - **Core language**: 100% complete
-- **Built-in objects**: 90%+ complete
+- **Built-in objects**: 95%+ complete
 - **Async infrastructure**: 100% complete (async/await, for-await-of, promises, microtasks)
 - **Iteration protocols**: 100% complete (sync and async)
 - **Module system**: 100% complete

@@ -16,101 +16,61 @@
 
 package com.caoccao.qjs4j.core;
 
+import com.caoccao.qjs4j.compilation.ast.SourceLocation;
+import com.caoccao.qjs4j.core.iterator.JSIteratorHelper;
+import com.caoccao.qjs4j.exceptions.JSErrorType;
+
 /**
- * Represents a JavaScript AggregateError object.
- * AggregateError represents an error when multiple errors need to be wrapped in a single error.
+ * Represents a JavaScript AggregateError object. AggregateError represents an error when multiple errors need to be
+ * wrapped in a single error.
  */
 public final class JSAggregateError extends JSError {
 
     public static final String NAME = "AggregateError";
 
     /**
-     * Create an AggregateError with an empty errors array.
-     */
-    public JSAggregateError(JSContext context) {
-        this(context, context.createJSArray(), "");
-    }
-
-    /**
      * Create an AggregateError with a message.
      */
     public JSAggregateError(JSContext context, String message) {
-        this(context, context.createJSArray(), message);
+        this(context, message, null);
     }
 
-    /**
-     * Create an AggregateError with errors and a message.
-     */
-    public JSAggregateError(JSContext context, JSArray errors, String message) {
-        super(context, NAME, message);
-        set("errors", errors);
-    }
-
-    public static JSObject create(JSContext context, JSValue... args) {
-        // AggregateError: new AggregateError(errors, message)
-        JSValue errors = args.length > 0 ? args[0] : JSUndefined.INSTANCE;
-        String message = "";
-        if (args.length > 1 && !(args[1] instanceof JSUndefined)) {
-            message = JSTypeConversions.toString(context, args[1]).value();
-        }
-        JSObject jsObject = new JSAggregateError(context, message);
-        jsObject.set("errors", errors);
-        context.transferPrototype(jsObject, NAME);
-        return jsObject;
-    }
-
-    public static JSObject createPrototype(JSContext context, JSValue... args) {
-        // Create Error prototype using the proper error class
-        JSError errorPrototype = new JSAggregateError(context);
-
-        errorPrototype.set("toString", new JSNativeFunction("toString", 0, JSError::errorToString));
-
-        // AggregateError(errors, message)
-        int length = 2;
-
-        // Create Error constructor as a function (following QuickJS pattern)
-        // QuickJS uses JS_NewCConstructor for error constructors
-        JSNativeFunction errorConstructor = new JSNativeFunction(
-                NAME,
-                length,
-                (childContext, thisObj, childArgs) -> {
-                    // The VM has already created thisObj with the correct prototype
-                    // We just need to initialize the error properties on thisObj
-                    if (!(thisObj instanceof JSObject obj)) {
-                        return JSUndefined.INSTANCE;
-                    }
-
-                    // Set name property
-                    obj.set("name", new JSString(NAME));
-
-                    // AggregateError: new AggregateError(errors, message)
-                    JSValue errors = childArgs.length > 0 ? childArgs[0] : JSUndefined.INSTANCE;
-                    String message = "";
-                    if (childArgs.length > 1 && !(childArgs[1] instanceof JSUndefined)) {
-                        message = JSTypeConversions.toString(childContext, childArgs[1]).value();
-                    }
-                    obj.set("errors", errors);
-                    obj.set("message", new JSString(message));
-
-                    // Return undefined to use the thisObj created by the VM
-                    return JSUndefined.INSTANCE;
-                });
-        errorConstructor.set("prototype", errorPrototype);
-
-        // Don't set constructor type - let the JSNativeFunction lambda handle construction
-        // Store error name for potential future use
-        errorConstructor.set("[[ErrorName]]", new JSString(NAME));
-
-        // Set constructor property on prototype
-        errorPrototype.set("constructor", errorConstructor);
-
-        return errorConstructor;
+    public JSAggregateError(JSContext context, String message, SourceLocation sourceLocation) {
+        super(context, NAME, message, sourceLocation);
     }
 
     /**
      * Get the errors array.
      */
     public JSArray getErrors() {
-        return get("errors").asArray().orElseGet(JSArray::new);
+        return get("errors").asArray().orElseGet(() -> new JSArray(context));
+    }
+
+    public static JSValue create(JSContext context, JSValue... args) {
+        JSAggregateError jsAggregateError = createWithMessage(context, args, 1, JSContext::createJSAggregateError);
+        if (jsAggregateError == null) {
+            return JSUndefined.INSTANCE;
+        }
+
+        // Step 4: InstallErrorCause(O, options)
+        if (args.length > 2 && !JSError.installErrorCause(context, jsAggregateError, args[2])) {
+            return JSUndefined.INSTANCE;
+        }
+
+        // Step 5: Let errorsList be ? IterableToList(errors).
+        JSValue errorsArg = JSValue.argumentOrUndefined(args, 0);
+        JSArray errorsList = JSIteratorHelper.iterableToList(context, errorsArg);
+        if (context.hasPendingException()) {
+            return JSUndefined.INSTANCE;
+        }
+        jsAggregateError.defineProperty(JSPropertyKey.ERRORS, errorsList,
+                JSPropertyDescriptor.DataState.ConfigurableWritable);
+
+        JSError.captureStackTraceBelowNewTarget(context, jsAggregateError);
+        return jsAggregateError;
+    }
+
+    public static JSObject createPrototype(JSContext context, JSValue... args) {
+        return JSErrorType.AggregateError.createPrototype(context);
     }
 }

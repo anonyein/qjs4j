@@ -16,116 +16,35 @@
 
 package com.caoccao.qjs4j.core;
 
-import java.nio.ByteBuffer;
-import java.util.StringJoiner;
+import com.caoccao.qjs4j.core.buffer.JSTypedArrayKind;
 
 /**
- * Represents a JavaScript Uint8Array.
- * 8-bit unsigned integer array.
+ * Represents a JavaScript Uint8Array. 8-bit unsigned integer array.
  */
 public final class JSUint8Array extends JSTypedArray {
     public static final int BYTES_PER_ELEMENT = 1;
     public static final String NAME = "Uint8Array";
 
     /**
-     * Create a Uint8Array with a new buffer.
+     * Create a Uint8Array view on an existing buffer.
      */
-    public JSUint8Array(int length) {
-        super(length, BYTES_PER_ELEMENT);
+    public JSUint8Array(JSContext context, IJSArrayBuffer buffer, long byteOffset, long length) {
+        super(context, buffer, byteOffset, length, JSTypedArrayKind.UINT8);
     }
 
     /**
-     * Create a Uint8Array view on an existing buffer.
+     * Create a Uint8Array with a new buffer.
      */
-    public JSUint8Array(JSArrayBufferable buffer, int byteOffset, int length) {
-        super(buffer, byteOffset, length, BYTES_PER_ELEMENT);
+    public JSUint8Array(JSContext context, long length) {
+        super(context, length, JSTypedArrayKind.UINT8);
     }
-
-    public static JSObject create(JSContext context, JSValue... args) {
-        int length = 0;
-        if (args.length >= 1) {
-            JSValue firstArg = args[0];
-            if (firstArg instanceof JSNumber lengthNum) {
-                length = (int) JSTypeConversions.toLength(context, lengthNum);
-            } else if (firstArg instanceof JSArrayBufferable jsArrayBufferable) {
-                length = -1;
-                int byteOffset = 0;
-                if (args.length >= 2) {
-                    byteOffset = (int) JSTypeConversions.toInteger(context, args[1]);
-                }
-                if (args.length >= 3) {
-                    length = (int) JSTypeConversions.toLength(context, JSTypeConversions.toNumber(context, args[2]));
-                }
-                return new JSUint8Array(jsArrayBufferable, byteOffset, length >= 0 ? length : jsArrayBufferable.getByteLength() / BYTES_PER_ELEMENT);
-            } else if (firstArg instanceof JSTypedArray jsTypedArray) {
-                length = jsTypedArray.getLength();
-                JSTypedArray newTypedArray = new JSUint8Array(length);
-                newTypedArray.setArray(context, jsTypedArray, 0);
-                return newTypedArray;
-            } else if (firstArg instanceof JSArray jsArray) {
-                length = (int) jsArray.getLength();
-                JSTypedArray jsTypedArray = new JSUint8Array(length);
-                jsTypedArray.setArray(context, jsArray, 0);
-                return jsTypedArray;
-            } else if (firstArg instanceof JSIterator jsIterator) {
-                JSArray jsArray = JSIteratorHelper.toArray(context, jsIterator);
-                length = (int) jsArray.getLength();
-                JSTypedArray jsTypedArray = new JSUint8Array(length);
-                jsTypedArray.setArray(context, jsArray, 0);
-                return jsTypedArray;
-            } else if (firstArg instanceof JSObject jsObject) {
-                length = (int) JSTypeConversions.toLength(context, JSTypeConversions.toNumber(context, jsObject.get("length")));
-                JSTypedArray jsTypedArray = new JSUint8Array(length);
-                for (int i = 0; i < length; i++) {
-                    jsTypedArray.setElement(i, JSTypeConversions.toNumber(context, jsObject.get(i)).value());
-                }
-                return jsTypedArray;
-            } else {
-                length = (int) JSTypeConversions.toLength(context, JSTypeConversions.toNumber(context, firstArg));
-            }
-        }
-        JSObject jsObject = new JSUint8Array(length);
-        context.transferPrototype(jsObject, NAME);
-        return jsObject;
-    }
-
 
     @Override
-    public double getElement(int index) {
-        checkIndex(index);
-        ByteBuffer buf = getByteBuffer();
+    double readElement(JSByteBuffer buf, long index) {
         return buf.get(index) & 0xFF; // Convert to unsigned
     }
 
-    @Override
-    public void setElement(int index, double value) {
-        checkIndex(index);
-        ByteBuffer buf = getByteBuffer();
-        int intValue = (int) value;
-        buf.put(index, (byte) (intValue & 0xFF));
-    }
-
-    @Override
-    public JSTypedArray subarray(int begin, int end) {
-        // Normalize indices
-        if (begin < 0) begin = Math.max(length + begin, 0);
-        else begin = Math.min(begin, length);
-
-        if (end < 0) end = Math.max(length + end, 0);
-        else end = Math.min(end, length);
-
-        int newLength = Math.max(end - begin, 0);
-        int newByteOffset = byteOffset + begin * BYTES_PER_ELEMENT;
-
-        return new JSUint8Array(buffer, newByteOffset, newLength);
-    }
-
-    @Override
-    public String toString() {
-        StringJoiner stringJoiner = new StringJoiner(",");
-        for (byte b : getByteBuffer().array()) {
-            stringJoiner.add(Integer.toString(b & 0xFF));
-        }
-        return stringJoiner.toString();
+    public static JSObject create(JSContext context, JSValue... args) {
+        return JSTypedArrayKind.UINT8.create(context, args);
     }
 }

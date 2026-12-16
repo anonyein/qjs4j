@@ -16,13 +16,16 @@
 
 package com.caoccao.qjs4j.regexp;
 
+import com.caoccao.qjs4j.utils.ByteArrayAccess;
+import com.caoccao.qjs4j.exceptions.JSSyntaxErrorException;
+
 import java.util.Arrays;
 
 /**
- * Represents compiled regex bytecode.
- * Based on QuickJS libregexp.h.
+ * Represents compiled regex bytecode. Based on QuickJS libregexp.h.
  */
-public record RegExpBytecode(byte[] instructions, int flags, int captureCount, String[] groupNames) {
+public record RegExpBytecode(byte[] instructions, int flags, int captureCount, int registerCount,
+        String[] groupNames) implements RegExpFlags {
     public static final int FLAG_DOTALL = 1 << 3;
     // Regex flags
     public static final int FLAG_GLOBAL = 1 << 0;
@@ -34,8 +37,13 @@ public record RegExpBytecode(byte[] instructions, int flags, int captureCount, S
     public static final int FLAG_UNICODE = 1 << 4;
     public static final int FLAG_UNICODE_SETS = 1 << 8;
 
+    /** Flag order in the compiled bytecode's string representation. */
+    private static final String FLAG_CHARACTERS = "gimsuydv";
+    private static final int[] FLAG_BITS = {FLAG_GLOBAL, FLAG_IGNORECASE, FLAG_MULTILINE, FLAG_DOTALL, FLAG_UNICODE,
+            FLAG_STICKY, FLAG_INDICES, FLAG_UNICODE_SETS};
+
     public RegExpBytecode(byte[] instructions, int flags, int captureCount) {
-        this(instructions, flags, captureCount, null);
+        this(instructions, flags, captureCount, ExecutionLimits.MAX_REGISTERS, null);
     }
 
     /**
@@ -46,18 +54,16 @@ public record RegExpBytecode(byte[] instructions, int flags, int captureCount, S
         if (flagStr != null) {
             for (int i = 0; i < flagStr.length(); i++) {
                 char c = flagStr.charAt(i);
-                flags |= switch (c) {
-                    case 'g' -> FLAG_GLOBAL;
-                    case 'i' -> FLAG_IGNORECASE;
-                    case 'm' -> FLAG_MULTILINE;
-                    case 's' -> FLAG_DOTALL;
-                    case 'u' -> FLAG_UNICODE;
-                    case 'y' -> FLAG_STICKY;
-                    case 'd' -> FLAG_INDICES;
-                    case 'v' -> FLAG_UNICODE_SETS;
-                    default -> throw new IllegalArgumentException("Invalid regex flag: " + c);
-                };
+                int index = FLAG_CHARACTERS.indexOf(c);
+                if (index < 0 || (flags & FLAG_BITS[index]) != 0) {
+                    throw new JSSyntaxErrorException("Invalid regular expression flags");
+                }
+                int flagBit = FLAG_BITS[index];
+                flags |= flagBit;
             }
+        }
+        if ((flags & FLAG_UNICODE) != 0 && (flags & FLAG_UNICODE_SETS) != 0) {
+            throw new JSSyntaxErrorException("Invalid regular expression flags");
         }
         return flags;
     }
@@ -67,60 +73,54 @@ public record RegExpBytecode(byte[] instructions, int flags, int captureCount, S
      */
     public String flagsToString() {
         StringBuilder sb = new StringBuilder();
-        if (isGlobal()) sb.append('g');
-        if (isIgnoreCase()) sb.append('i');
-        if (isMultiline()) sb.append('m');
-        if (isDotAll()) sb.append('s');
-        if (isUnicode()) sb.append('u');
-        if (isSticky()) sb.append('y');
-        if (hasIndices()) sb.append('d');
-        if (hasUnicodeSets()) sb.append('v');
+        for (int i = 0; i < FLAG_BITS.length; i++) {
+            if ((flags & FLAG_BITS[i]) != 0) {
+                sb.append(FLAG_CHARACTERS.charAt(i));
+            }
+        }
         return sb.toString();
     }
 
-    public boolean hasIndices() {
-        return (flags & FLAG_INDICES) != 0;
+    /**
+     * Read a 16-bit unsigned value from bytecode (little-endian).
+     */
+    static int readU16(byte[] bc, int offset) {
+        return ByteArrayAccess.read16(bc, offset);
     }
 
-    public boolean hasNamedGroups() {
-        return (flags & FLAG_NAMED_GROUPS) != 0;
+    /**
+     * Read a 32-bit unsigned value from bytecode (little-endian).
+     */
+    static int readU32(byte[] bc, int offset) {
+        return ByteArrayAccess.read32(bc, offset);
     }
 
     public boolean hasUnicodeSets() {
         return (flags & FLAG_UNICODE_SETS) != 0;
     }
 
-    public boolean isDotAll() {
-        return (flags & FLAG_DOTALL) != 0;
-    }
-
-    public boolean isGlobal() {
-        return (flags & FLAG_GLOBAL) != 0;
-    }
-
-    public boolean isIgnoreCase() {
-        return (flags & FLAG_IGNORECASE) != 0;
-    }
-
-    public boolean isMultiline() {
-        return (flags & FLAG_MULTILINE) != 0;
-    }
-
-    public boolean isSticky() {
-        return (flags & FLAG_STICKY) != 0;
-    }
-
-    public boolean isUnicode() {
-        return (flags & FLAG_UNICODE) != 0;
-    }
-
     @Override
     public String toString() {
-        return "RegExpBytecode{" +
-                "instructions=" + instructions.length + " bytes, " +
-                "flags=" + flagsToString() + ", " +
-                "captureCount=" + captureCount +
-                (groupNames != null ? ", groupNames=" + Arrays.toString(groupNames) : "") +
-                '}';
+        return "RegExpBytecode{" + "instructions=" + instructions.length + " bytes, " + "flags=" + flagsToString()
+                + ", " + "captureCount=" + captureCount
+                + (groupNames != null ? ", groupNames=" + Arrays.toString(groupNames) : "") + '}';
+    }
+
+    /**
+     * Registers the matcher must be able to hold.
+     * <p>
+     * Only the zero-advance check allocates one, so most patterns use none and the maximum any pattern can reach is
+     * {@link ExecutionLimits#MAX_REGISTERS}. The matcher saves and restores this many on every backtrack point where
+     * state changed, so sizing it to what the pattern actually uses — rather than always to the maximum — is what keeps
+     * the backtrack stack inside the memory budget for a long subject.
+     */
+    public static final class ExecutionLimits {
+        /**
+         * The register operand is an unsigned byte.
+         */
+        public static final int MAX_REGISTERS = 256;
+
+        private ExecutionLimits() {
+        }
     }
 }

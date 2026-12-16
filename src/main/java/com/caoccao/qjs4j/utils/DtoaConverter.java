@@ -16,238 +16,88 @@
 
 package com.caoccao.qjs4j.utils;
 
+import com.caoccao.qjs4j.builtins.number.NumberPrototype;
+import com.caoccao.qjs4j.exceptions.JSRangeErrorException;
+
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
-import java.util.Locale;
 
 /**
- * Double-to-ASCII converter.
- * Implements proper JavaScript number-to-string conversion.
- * Based on QuickJS dtoa.c implementation.
+ * Double-to-ASCII converter. Implements proper JavaScript number-to-string conversion. Based on QuickJS dtoa.c
+ * implementation.
  * <p>
- * Supports JavaScript's Number.prototype methods:
- * - toString() - free format
- * - toFixed(fractionDigits) - fixed decimal notation
- * - toExponential(fractionDigits) - exponential notation
- * - toPrecision(precision) - significant digits
+ * Supports JavaScript's Number.prototype methods: - toString() - free format - toFixed(fractionDigits) - fixed decimal
+ * notation - toExponential(fractionDigits) - exponential notation - toPrecision(precision) - significant digits
  */
 public final class DtoaConverter {
 
+    // 10^22 is the largest exact power of ten in a double. Its odd factor 5^22 fits in 53 bits.
+    private static final double[] FIXED_SCALES = {1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13,
+            1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
     public static final double FIXED_THRESHOLD = 1e21;
+    private static final String FIXED_ZERO_PREFIX = "0." + "0".repeat(22);
+
     public static final int MAX_DIGITS = 100;
     public static final int MAX_PRECISION = 100;
+    private static final MathContext[] NEAREST = shortestRoundingContexts();
 
-    /**
-     * Clean up number string by removing trailing zeros and unnecessary decimal points.
-     */
-    private static String cleanupNumberString(String str) {
-        if (!str.contains(".")) {
-            return str;
+    private static void appendExponential(StringBuilder result, String digits, int exponent) {
+        result.append(digits.charAt(0));
+        if (digits.length() > 1) {
+            result.append('.').append(digits, 1, digits.length());
         }
+        result.append('e').append(exponent >= 0 ? '+' : '-').append(Math.abs(exponent));
+    }
 
-        // Remove trailing zeros after decimal point
-        int i = str.length() - 1;
-        while (i >= 0 && str.charAt(i) == '0') {
-            i--;
+    private static void checkFractionDigits(int fractionDigits) {
+        if (fractionDigits < 0 || fractionDigits > MAX_DIGITS) {
+            throw new JSRangeErrorException("fractionDigits must be between 0 and " + MAX_DIGITS);
         }
-
-        // Remove decimal point if no fractional part remains
-        if (i >= 0 && str.charAt(i) == '.') {
-            i--;
-        }
-
-        return str.substring(0, i + 1);
     }
 
     /**
-     * Convert a double to string using free format (automatic best representation).
-     * This is the default JavaScript toString() behavior.
+     * Convert a double to string using free format (automatic best representation). This is the default JavaScript
+     * toString() behavior.
      */
     public static String convert(double value) {
-        return convert(value, false);
+        // A safe integer has a unique integer spelling and is always printed in fixed notation.
+        // Larger integers may round-trip through a shorter decimal than their exact value.
+        long integer = (long) value;
+        if (integer == value && Math.abs(value) <= NumberPrototype.MAX_SAFE_INTEGER) {
+            return formatInteger(integer);
+        }
+        return formatShortest(value, false);
     }
 
     /**
      * Convert a double to string with optional minus zero handling.
      *
-     * @param value         The value to convert
-     * @param showMinusZero If true, show "-0" for negative zero
+     * @param value
+     *            The value to convert
+     * @param showMinusZero
+     *            If true, show "-0" for negative zero
      */
     public static String convert(double value, boolean showMinusZero) {
-        // Handle special values
-        if (Double.isNaN(value)) {
-            return "NaN";
+        if (showMinusZero && Double.doubleToRawLongBits(value) == Double.doubleToRawLongBits(-0.0)) {
+            return "-0";
         }
-        if (Double.isInfinite(value)) {
-            return value > 0 ? "Infinity" : "-Infinity";
-        }
-        if (value == 0.0) {
-            // Check for negative zero
-            if (showMinusZero && Double.doubleToRawLongBits(value) == Double.doubleToRawLongBits(-0.0)) {
-                return "-0";
-            }
-            return "0";
-        }
-
-        // JavaScript uses exponential notation when exponent < -6 or >= 21
-        // Java's Double.toString uses different rules, so we need custom logic
-
-        // Calculate the exponent
-        double absValue = Math.abs(value);
-        int exponent = 0;
-        if (absValue != 0) {
-            exponent = (int) Math.floor(Math.log10(absValue));
-        }
-
-        // Use exponential notation for very small or very large numbers
-        if (absValue != 0 && (exponent < -6 || exponent >= 21)) {
-            // Use exponential notation
-            String result = Double.toString(value);
-            // Convert uppercase 'E' to lowercase 'e' for JavaScript standard
-            result = result.replace('E', 'e');
-
-            // Clean up mantissa: remove trailing zeros and unnecessary decimal point
-            // Split by 'e' to get mantissa and exponent parts
-            int eIndex = result.indexOf('e');
-            if (eIndex != -1) {
-                String mantissa = result.substring(0, eIndex);
-                String exp = result.substring(eIndex);
-
-                // Remove trailing zeros and decimal point from mantissa
-                if (mantissa.contains(".")) {
-                    mantissa = mantissa.replaceAll("0+$", "").replaceAll("\\.$", "");
-                }
-
-                result = mantissa + exp;
-            }
-
-            return result;
-        }
-
-        // Use decimal notation
-        // For numbers in the safe range, use BigDecimal for accurate representation
-        String result;
-        if (value == Math.floor(value) && absValue < 1e15) {
-            // Integer value - no decimal point
-            result = String.format("%.0f", value);
-        } else {
-            // Use BigDecimal to avoid precision issues
-            result = Double.toString(value);
-            // If Java's toString used exponential notation, we need to convert it
-            if (result.contains("E") || result.contains("e")) {
-                // Convert from exponential to decimal
-                result = String.format("%.15f", value).replaceAll("0+$", "").replaceAll("\\.$", "");
-            }
-            // Remove trailing zeros after decimal point
-            if (result.contains(".")) {
-                result = result.replaceAll("0+$", "").replaceAll("\\.$", "");
-            }
-        }
-
-        return result;
+        return convert(value);
     }
 
     /**
-     * Convert a decimal string to exponential notation.
-     * Preserves the significant digits from the input string.
-     */
-    private static String convertDecimalToExponential(String decimalStr) {
-        // Handle signs
-        boolean negative = decimalStr.startsWith("-");
-        if (negative) {
-            decimalStr = decimalStr.substring(1);
-        }
-
-        // Handle special cases from Double.toString()
-        if (decimalStr.equals("0.0")) {
-            return "0e+0";
-        }
-        if (decimalStr.contains("E") || decimalStr.contains("e")) {
-            // Already in exponential form, just normalize
-            String result = normalizeExponentialFormat(decimalStr);
-            return negative ? "-" + result : result;
-        }
-
-        // Remove decimal point and count position
-        int decimalPos = decimalStr.indexOf('.');
-        String digits;
-        int exponent;
-
-        if (decimalPos == -1) {
-            // No decimal point - integer
-            digits = decimalStr;
-            // Remove trailing zeros
-            int i = digits.length() - 1;
-            while (i > 0 && digits.charAt(i) == '0') {
-                i--;
-            }
-            digits = digits.substring(0, i + 1);
-            exponent = digits.length() - 1;
-        } else {
-            // Has decimal point
-            String intPart = decimalStr.substring(0, decimalPos);
-            String fracPart = decimalStr.substring(decimalPos + 1);
-
-            if (intPart.equals("0")) {
-                // Number like 0.00123 → 1.23e-3
-                // Find first non-zero digit
-                int firstNonZero = 0;
-                while (firstNonZero < fracPart.length() && fracPart.charAt(firstNonZero) == '0') {
-                    firstNonZero++;
-                }
-                if (firstNonZero == fracPart.length()) {
-                    // All zeros
-                    return "0e+0";
-                }
-                digits = fracPart.substring(firstNonZero);
-                exponent = -(firstNonZero + 1);
-            } else {
-                // Number like 123.456 → 1.23456e+2
-                digits = intPart + fracPart;
-                exponent = intPart.length() - 1;
-            }
-        }
-
-        // Remove trailing zeros from digits
-        int lastNonZero = digits.length() - 1;
-        while (lastNonZero > 0 && digits.charAt(lastNonZero) == '0') {
-            lastNonZero--;
-        }
-        digits = digits.substring(0, lastNonZero + 1);
-
-        // Format mantissa
-        StringBuilder result = new StringBuilder();
-        if (negative) {
-            result.append('-');
-        }
-        result.append(digits.charAt(0));
-        if (digits.length() > 1) {
-            result.append('.');
-            result.append(digits.substring(1));
-        }
-
-        // Format exponent
-        result.append('e');
-        result.append(exponent >= 0 ? '+' : "");
-        result.append(exponent);
-
-        return result.toString();
-    }
-
-    /**
-     * Convert to exponential notation.
-     * Implements Number.prototype.toExponential(fractionDigits).
+     * Convert to exponential notation. Implements Number.prototype.toExponential(fractionDigits).
      *
-     * @param value          The value to convert
-     * @param fractionDigits Number of digits after decimal point (0-100)
+     * @param value
+     *            The value to convert
+     * @param fractionDigits
+     *            Number of digits after decimal point (0-100)
      * @return The formatted string in exponential notation
-     * @throws IllegalArgumentException if fractionDigits is out of range
+     * @throws IllegalArgumentException
+     *             if fractionDigits is out of range
      */
     public static String convertExponentialWithFractionDigits(double value, int fractionDigits) {
-        if (fractionDigits < 0 || fractionDigits > MAX_DIGITS) {
-            throw new IllegalArgumentException("fractionDigits must be between 0 and " + MAX_DIGITS);
-        }
+        checkFractionDigits(fractionDigits);
 
         // Handle special values
         if (Double.isNaN(value)) {
@@ -261,129 +111,93 @@ public final class DtoaConverter {
     }
 
     /**
-     * Convert to exponential notation with automatic precision.
-     * Implements Number.prototype.toExponential() with no arguments.
-     * Uses the minimum number of significant digits to uniquely represent the value.
+     * Convert to exponential notation with automatic precision. Implements Number.prototype.toExponential() with no
+     * arguments. Uses the minimum number of significant digits to uniquely represent the value.
      *
-     * @param value The value to convert
+     * @param value
+     *            The value to convert
      * @return The formatted string in exponential notation
      */
     public static String convertExponentialWithoutFractionDigits(double value) {
-        // Handle special values
-        if (Double.isNaN(value)) {
-            return "NaN";
-        }
-        if (Double.isInfinite(value)) {
-            return value > 0 ? "Infinity" : "-Infinity";
-        }
-
-        // Get the string representation which has the minimal precision
-        String str = Double.toString(value);
-
-        // Convert to exponential notation from the decimal string
-        return convertDecimalToExponential(str);
+        return formatShortest(value, true);
     }
 
     /**
-     * Convert to fixed-point notation.
-     * Implements Number.prototype.toFixed(fractionDigits).
+     * Convert to fixed-point notation. Implements Number.prototype.toFixed(fractionDigits).
      *
-     * @param value          The value to convert
-     * @param fractionDigits Number of digits after decimal point (0-100)
+     * @param value
+     *            The value to convert
+     * @param fractionDigits
+     *            Number of digits after decimal point (0-100)
      * @return The formatted string in fixed notation
-     * @throws IllegalArgumentException if fractionDigits is out of range
+     * @throws JSRangeErrorException
+     *             if fractionDigits is out of range
      */
     public static String convertFixed(double value, int fractionDigits) {
-        if (fractionDigits < 0 || fractionDigits > MAX_DIGITS) {
-            throw new IllegalArgumentException("fractionDigits must be between 0 and " + MAX_DIGITS);
-        }
+        checkFractionDigits(fractionDigits);
 
-        // Handle special values
-        if (Double.isNaN(value)) {
-            return "NaN";
+        double magnitude = Math.abs(value);
+        if (fractionDigits < FIXED_SCALES.length) {
+            double scale = FIXED_SCALES[fractionDigits];
+            double scaled = magnitude * scale;
+            // Below 2^52 every half-integer is representable. Rounding the product to double can land
+            // on the midpoint but cannot cross it. In that case recover the exact side with a single
+            // fused operation, rounding a true tie away from zero.
+            if (scaled < 0x1.0p52) {
+                long rounded = (long) scaled;
+                double midpoint = rounded + 0.5;
+                if (scaled > midpoint || (scaled == midpoint && Math.fma(magnitude, scale, -midpoint) >= 0)) {
+                    rounded++;
+                }
+                return formatFixed(rounded, fractionDigits, value < 0);
+            }
         }
-        if (Double.isInfinite(value)) {
-            return value > 0 ? "Infinity" : "-Infinity";
-        }
-
-        // JavaScript uses exponential notation for very large numbers in toFixed
-        if (Math.abs(value) >= FIXED_THRESHOLD) {
+        if (!Double.isFinite(value) || magnitude >= FIXED_THRESHOLD) {
             return convert(value);
         }
-
-        // Use BigDecimal for precise fixed-point formatting
-        // Note: Use new BigDecimal(value) instead of BigDecimal.valueOf(value)
-        // to preserve the exact binary representation of the double, including
-        // floating-point rounding errors, which matches JavaScript behavior.
-        try {
-            BigDecimal bigDecimal = new BigDecimal(value);
-            bigDecimal = bigDecimal.setScale(fractionDigits, RoundingMode.HALF_UP);
-            return bigDecimal.toPlainString();
-        } catch (NumberFormatException e) {
-            // Fallback to String.format
-            return String.format(Locale.US, "%." + fractionDigits + "f", value);
-        }
+        // Round the exact binary value, including any error in the original decimal input.
+        BigDecimal decimal = new BigDecimal(value).setScale(fractionDigits, RoundingMode.HALF_UP);
+        String result = decimal.toPlainString();
+        return value < 0 && decimal.signum() == 0 ? "-" + result : result;
     }
 
     /**
-     * Convert integer to string (optimized path).
-     */
-    public static String convertInt(int value) {
-        return Integer.toString(value);
-    }
-
-    /**
-     * Convert integer to string with specified radix (2-36).
-     */
-    public static String convertIntRadix(int value, int radix) {
-        if (radix < 2 || radix > 36) {
-            throw new IllegalArgumentException("radix must be between 2 and 36");
-        }
-        return Integer.toString(value, radix);
-    }
-
-    /**
-     * Convert long to string (optimized path).
-     */
-    public static String convertLong(long value) {
-        return Long.toString(value);
-    }
-
-    /**
-     * Convert long to string with specified radix (2-36).
-     */
-    public static String convertLongRadix(long value, int radix) {
-        if (radix < 2 || radix > 36) {
-            throw new IllegalArgumentException("radix must be between 2 and 36");
-        }
-        return Long.toString(value, radix);
-    }
-
-    /**
-     * Convert a double to string with specified radix (2-36).
-     * Uses QuickJS-compatible dtoa algorithm for exact JavaScript compatibility.
+     * Convert a double to string with specified radix (2-36). Uses QuickJS-compatible dtoa algorithm for exact
+     * JavaScript compatibility.
      *
-     * @param value The value to convert
-     * @param radix The radix (base) to use for conversion (2-36)
+     * @param value
+     *            The value to convert
+     * @param radix
+     *            The radix (base) to use for conversion (2-36)
      * @return The string representation in the specified radix
      */
     public static String convertToRadix(double value, int radix) {
-        // Use QuickJS-compatible dtoa implementation
-        return JSDtoa.toString(value, radix);
+        if (Double.isNaN(value)) {
+            return "NaN";
+        }
+        if (Double.isInfinite(value)) {
+            return value > 0 ? "Infinity" : "-Infinity";
+        }
+        if (value == 0) {
+            return "0";
+        }
+        return doubleToRadixString(value, radix);
     }
 
     /**
-     * Convert with specified precision (significant digits).
-     * Implements Number.prototype.toPrecision(precision).
+     * Convert with specified precision (significant digits). Implements Number.prototype.toPrecision(precision).
      *
-     * @param value     The value to convert
-     * @param precision Number of significant digits (1-100)
+     * @param value
+     *            The value to convert
+     * @param precision
+     *            Number of significant digits (1-100)
      * @return The formatted string
-     * @throws IllegalArgumentException if precision is out of range
+     * @throws IllegalArgumentException
+     *             if precision is out of range
      */
     public static String convertWithPrecision(double value, int precision) {
         if (precision < 1 || precision > MAX_DIGITS) {
-            throw new IllegalArgumentException("precision must be between 1 and " + MAX_DIGITS);
+            throw new JSRangeErrorException("precision must be between 1 and " + MAX_DIGITS);
         }
 
         // Handle special values
@@ -412,7 +226,7 @@ public final class DtoaConverter {
         // Use exponential notation if exponent < -6 or exponent >= precision
         if (exponent < -6 || exponent >= precision) {
             // Use exponential notation with (precision - 1) fractional digits
-            return formatExponentialPrecision(value, precision - 1);
+            return formatExponential(value, precision - 1);
         } else {
             // Use fixed notation
             // Round to precision significant digits
@@ -424,8 +238,87 @@ public final class DtoaConverter {
             String str = bd.toPlainString();
 
             // Count significant digits and add trailing zeros if needed
-            return formatFixedPrecision(str, precision, exponent);
+            return formatFixedPrecision(str, precision);
         }
+    }
+
+    /**
+     * A port of V8's {@code DoubleToRadixCString}: fraction digits only up to the precision of the input, rounded half
+     * to even with carry, and integer digits beyond 2<sup>53</sup> written as zeros.
+     * <p>
+     * The QuickJS algorithm this replaces printed {@code (1/3).toString(36)} as {@code 0.bzzzzzzzzzxk} where V8 prints
+     * {@code 0.c}, and {@code (1e21).toString(36)} as {@code 5v1j4f4ds7a000} where V8 prints {@code 5v1j4f4ds7c000}.
+     *
+     * @param value
+     *            a finite, non-zero value
+     * @param radix
+     *            the radix, 2 to 36
+     * @return the digits
+     */
+    private static String doubleToRadixString(double value, int radix) {
+        final String chars = "0123456789abcdefghijklmnopqrstuvwxyz";
+        boolean negative = value < 0;
+        if (negative) {
+            value = -value;
+        }
+        // Split the value into an integer part and a fractional part.
+        double integer = Math.floor(value);
+        double fraction = value - integer;
+        // Fraction digits are computed only up to the input's precision.
+        double delta = Math.max(0.5 * (Math.nextUp(value) - value), Double.MIN_VALUE);
+        StringBuilder fractionDigits = new StringBuilder();
+        if (fraction >= delta) {
+            do {
+                // Shift up by one digit.
+                fraction *= radix;
+                delta *= radix;
+                int digit = (int) fraction;
+                fractionDigits.append(chars.charAt(digit));
+                fraction -= digit;
+                // Round to even.
+                if (fraction > 0.5 || (fraction == 0.5 && (digit & 1) != 0)) {
+                    if (fraction + delta > 1) {
+                        // Back-trace the digits already written in case of a carry.
+                        while (true) {
+                            int last = fractionDigits.length() - 1;
+                            if (last < 0) {
+                                // Carry over into the integer part.
+                                integer += 1;
+                                break;
+                            }
+                            char c = fractionDigits.charAt(last);
+                            int lastDigit = c > '9' ? c - 'a' + 10 : c - '0';
+                            fractionDigits.setLength(last);
+                            if (lastDigit + 1 < radix) {
+                                fractionDigits.append(chars.charAt(lastDigit + 1));
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            } while (fraction >= delta);
+        }
+        // Integer digits; the ones a double cannot represent are written as zeros.
+        StringBuilder integerDigits = new StringBuilder();
+        while (Math.getExponent(integer / radix) > 52) {
+            integer /= radix;
+            integerDigits.append('0');
+        }
+        do {
+            double remainder = integer % radix;
+            integerDigits.append(chars.charAt((int) remainder));
+            integer = (integer - remainder) / radix;
+        } while (integer > 0);
+        StringBuilder result = new StringBuilder(integerDigits.length() + fractionDigits.length() + 2);
+        if (negative) {
+            result.append('-');
+        }
+        result.append(integerDigits.reverse());
+        if (!fractionDigits.isEmpty()) {
+            result.append('.').append(fractionDigits);
+        }
+        return result.toString();
     }
 
     /**
@@ -459,36 +352,48 @@ public final class DtoaConverter {
         // Round to the desired number of fraction digits
         mantissa = mantissa.setScale(fractionDigits, RoundingMode.HALF_UP);
 
+        // After rounding, mantissa may have carried (e.g., 9.999 -> 10.0).
+        // Renormalize: if mantissa >= 10, divide by 10 and increment exponent.
+        if (mantissa.abs().compareTo(BigDecimal.TEN) >= 0) {
+            mantissa = mantissa.movePointLeft(1).setScale(fractionDigits, RoundingMode.HALF_UP);
+            exponent++;
+        }
+
         // Format the result - keep the exact precision as specified by fractionDigits
         String mantissaStr = mantissa.toPlainString();
 
-        String result = mantissaStr +
-                'e' +
-                (exponent >= 0 ? '+' : "") +
-                exponent;
+        String result = mantissaStr + 'e' + (exponent >= 0 ? '+' : "") + exponent;
 
         return result;
     }
 
-    /**
-     * Format a value in exponential notation for toPrecision.
-     * fractionDigits is the number of digits after the decimal point in the mantissa.
-     */
-    private static String formatExponentialPrecision(double value, int fractionDigits) {
-        // Use String.format for exponential notation
-        String format = "%." + fractionDigits + "e";
-        String result = String.format(Locale.US, format, value);
-
-        // Clean up the exponent part (remove leading zeros after e+ or e-)
-        result = result.replaceAll("e([+-])0+(\\d)", "e$1$2");
-
-        return result;
+    private static String formatFixed(long rounded, int fractionDigits, boolean negative) {
+        if (fractionDigits == 0) {
+            if (negative && rounded == 0) {
+                return "-0";
+            }
+            return formatInteger(negative ? -rounded : rounded);
+        }
+        // At most a sign, a leading zero, a decimal point and 22 fractional digits.
+        StringBuilder result = new StringBuilder(25);
+        if (negative) {
+            result.append('-');
+        }
+        int start = result.length();
+        result.append(rounded);
+        int point = result.length() - fractionDigits;
+        if (point > start) {
+            result.insert(point, '.');
+        } else {
+            result.insert(start, FIXED_ZERO_PREFIX, 0, 2 + start - point);
+        }
+        return result.toString();
     }
 
     /**
      * Format a string to have exactly precision significant digits in fixed notation.
      */
-    private static String formatFixedPrecision(String str, int precision, int exponent) {
+    private static String formatFixedPrecision(String str, int precision) {
         // Remove sign for processing
         boolean negative = str.startsWith("-");
         if (negative) {
@@ -526,6 +431,62 @@ public final class DtoaConverter {
         return negative ? "-" + str : str;
     }
 
+    private static String formatInteger(long integer) {
+        return integer == 0 ? "0" : Long.toString(integer);
+    }
+
+    private static String formatShortest(double value, boolean exponential) {
+        // Handle special values
+        if (Double.isNaN(value)) {
+            return "NaN";
+        }
+        if (Double.isInfinite(value)) {
+            return value > 0 ? "Infinity" : "-Infinity";
+        }
+        if (value == 0.0) {
+            return exponential ? "0e+0" : "0";
+        }
+
+        boolean negative = value < 0;
+        double absValue = Math.abs(value);
+
+        BigDecimal shortest = shortestDecimal(absValue);
+        String digits = shortest.unscaledValue().abs().toString();
+        int k = digits.length();
+        // n = exponent + 1 (position count of the most significant digit)
+        int n = shortest.precision() - shortest.scale();
+
+        // Format according to ES2024 Number::toString (7.1.12.1)
+        StringBuilder result = new StringBuilder();
+        if (negative) {
+            result.append('-');
+        }
+
+        if (exponential || n <= -6 || n > 21) {
+            appendExponential(result, digits, n - 1);
+        } else if (k <= n) {
+            // Case: integer form with trailing zeros (e.g., 1200)
+            result.append(digits);
+            for (int i = 0; i < n - k; i++) {
+                result.append('0');
+            }
+        } else if (0 < n) {
+            // Case: decimal form (e.g., 12.34)
+            result.append(digits, 0, n);
+            result.append('.');
+            result.append(digits, n, k);
+        } else {
+            // Case: small decimal (e.g., 0.001234)
+            result.append("0.");
+            for (int i = 0; i < -n; i++) {
+                result.append('0');
+            }
+            result.append(digits);
+        }
+
+        return result.toString();
+    }
+
     /**
      * Get the base-10 exponent of a value.
      */
@@ -536,32 +497,41 @@ public final class DtoaConverter {
         return (int) Math.floor(Math.log10(Math.abs(value)));
     }
 
-    /**
-     * Normalize exponential format from Java to JavaScript style.
-     * Java uses "e+00", "e-00", JavaScript uses "e+0", "e-0"
-     */
-    private static String normalizeExponentialFormat(String str) {
-        // Find 'e' or 'E'
-        int eIndex = str.indexOf('e');
-        if (eIndex == -1) {
-            eIndex = str.indexOf('E');
-        }
-        if (eIndex == -1) {
-            return str;
+    private static BigDecimal shortestDecimal(double absValue) {
+        // Find the shortest decimal representation using BigDecimal.
+        // ES2024 spec: find s,k,n where k>=1, 10^(k-1) <= s < 10^k,
+        // s * 10^(n-k) == value as double, and k is as small as possible.
+        BigDecimal exact = new BigDecimal(absValue);
+        // Only a power of two has a rounding interval narrower below than above, so only there can the k-digit
+        // decimal on the far side of the value read back as the value while the nearest one does not.
+        boolean powerOfTwo = (Double.doubleToRawLongBits(absValue) & 0x000F_FFFF_FFFF_FFFFL) == 0;
+        for (int k = 1; k <= 21; k++) {
+            // The nearest k-digit decimal first, as the specification prefers; failing that, the k-digit decimal on
+            // the other side of the value. Testing only the nearest one missed values such as 2 ** -24, whose
+            // nearest 16-digit decimal (…062) reads back as another double while …063 reads back as itself, and
+            // printed 17 digits.
+            BigDecimal candidate = exact.round(NEAREST[k]);
+            if (candidate.doubleValue() == absValue) {
+                return candidate.stripTrailingZeros();
+            }
+            if (!powerOfTwo) {
+                continue;
+            }
+            RoundingMode otherSide = candidate.compareTo(exact) < 0 ? RoundingMode.CEILING : RoundingMode.FLOOR;
+            candidate = exact.round(new MathContext(k, otherSide));
+            if (candidate.doubleValue() == absValue) {
+                return candidate.stripTrailingZeros();
+            }
         }
 
-        String mantissa = str.substring(0, eIndex);
-        String exponentPart = str.substring(eIndex + 1);
+        return exact.stripTrailingZeros();
+    }
 
-        // Parse and reformat exponent
-        char sign = '+';
-        int startIndex = 0;
-        if (exponentPart.charAt(0) == '+' || exponentPart.charAt(0) == '-') {
-            sign = exponentPart.charAt(0);
-            startIndex = 1;
+    private static MathContext[] shortestRoundingContexts() {
+        MathContext[] contexts = new MathContext[22];
+        for (int i = 1; i < contexts.length; i++) {
+            contexts[i] = new MathContext(i, RoundingMode.HALF_EVEN);
         }
-
-        int exponent = Integer.parseInt(exponentPart.substring(startIndex));
-        return mantissa + "e" + sign + exponent;
+        return contexts;
     }
 }

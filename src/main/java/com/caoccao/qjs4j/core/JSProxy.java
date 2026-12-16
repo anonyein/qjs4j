@@ -16,308 +16,269 @@
 
 package com.caoccao.qjs4j.core;
 
-import com.caoccao.qjs4j.exceptions.JSException;
+import com.caoccao.qjs4j.core.proxy.JSReflectObject;
+import com.caoccao.qjs4j.core.proxy.ProxyDescriptorInvariants;
+import com.caoccao.qjs4j.core.proxy.ProxyOwnKeys;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 
 /**
- * Represents a JavaScript Proxy object.
- * Proxies wrap a target object and intercept operations on it via handler
- * traps.
+ * Represents a JavaScript Proxy object. Proxies wrap a target object and intercept operations on it via handler traps.
  * Based on ES2020 Proxy specification (simplified).
  */
 public final class JSProxy extends JSObject {
     public static final String NAME = "Proxy";
-    private final JSContext context;
     private final JSObject handler;
-    private final boolean isFunc;
-    private final JSValue target;
     private boolean revoked = false;
+    private final JSValue target;
 
     /**
      * Create a new Proxy.
      *
-     * @param target  The target object or function to wrap
-     * @param handler The handler object with trap functions
-     * @param context The execution context
+     * @param context
+     *            The execution context
+     * @param target
+     *            The target object or function to wrap
+     * @param handler
+     *            The handler object with trap functions
      */
-    public JSProxy(JSValue target, JSObject handler, JSContext context) {
-        super();
+    public JSProxy(JSContext context, JSValue target, JSObject handler) {
+        super(context);
         this.target = target;
         this.handler = handler;
-        this.context = context;
-        this.isFunc = JSTypeChecking.isFunction(target);
-    }
-
-    public static JSObject create(JSContext context, JSValue... args) {
-        // Proxy requires exactly 2 arguments: target and handler
-        if (args.length < 2) {
-            return context.throwTypeError("Cannot create proxy with a non-object as target or handler");
-        }
-        // Target must be an object (since JSFunction extends JSObject, this covers
-        // both)
-        JSValue target = args[0];
-        if (!(target instanceof JSObject)) {
-            return context.throwTypeError("Proxy target must be an object");
-        }
-        if (!(args[1] instanceof JSObject handler)) {
-            return context.throwTypeError("Proxy handler must be an object");
-        }
-        // Create Proxy object
-        // Note: We don't set the proxy's internal prototype from the target.
-        // The proxy intercepts prototype operations via getPrototypeOf/setPrototypeOf
-        // traps.
-        return new JSProxy(target, handler, context);
     }
 
     /**
-     * Apply trap for function proxies.
-     * ES2020 9.5.13 [[Call]]
+     * Apply trap for function proxies. ES2020 9.5.13 [[Call]]
      */
     public JSValue apply(JSContext context, JSValue thisArg, JSValue[] args) {
-        if (revoked) {
-            throw new JSException(
-                    this.context.throwTypeError("Cannot perform 'apply' on a proxy that has been revoked"));
+        JSContext runningContext = resolveExecutionContext(context);
+        if (rejectRevoked(runningContext, "apply")) {
+            return null;
         }
 
-        if (!isFunc) {
-            throw new JSException(this.context.throwTypeError("not a function"));
+        if (!JSTypeChecking.isFunction(target)) {
+            return runningContext.rejectTypeError("not a function");
         }
 
-        JSValue trap = getTrapMethod("apply");
-        if (trap instanceof JSUndefined) {
-            if (target instanceof JSFunction targetFunc) {
-                return targetFunc.call(context, thisArg, args);
+        JSValue trapFunc = getCallableTrap("apply", runningContext);
+        if (runningContext.hasPendingException()) {
+            return null;
+        }
+        if (trapFunc == null) {
+            if (target instanceof JSProxy targetProxy) {
+                return targetProxy.apply(runningContext, thisArg, args);
             }
-            throw new JSException(this.context.throwTypeError("target is not callable"));
-        }
-
-        if (!(trap instanceof JSFunction trapFunc)) {
-            throw new JSException(this.context.throwTypeError("apply trap must be a function"));
+            if (target instanceof JSFunction targetFunc) {
+                return targetFunc.call(runningContext, thisArg, args);
+            }
+            return runningContext.rejectTypeError("target is not callable");
         }
 
         // Create arguments array
-        JSArray argArray = createArgumentsArray(args);
+        JSArray argArray = runningContext.createJSArray(args);
 
         // Call trap: handler.apply(target, thisArg, argumentsList)
-        JSValue[] trapArgs = new JSValue[] { target, thisArg, argArray };
-        return trapFunc.call(context, handler, trapArgs);
+        JSValue[] trapArgs = new JSValue[]{target, thisArg, argArray};
+        return callCallableTrap(runningContext, runningContext, trapFunc, trapArgs);
+    }
+
+    private JSValue callCallableTrap(JSContext caller, JSContext trapContext, JSValue trap, JSValue[] args) {
+        if (trap instanceof JSProxy proxy) {
+            // Keep the native trap's interrupt and cross-realm exception boundary without allocating a JS function.
+            return JSNativeFunction.callInRealm(caller, trapContext, proxy::apply, handler, args);
+        }
+        return ((JSFunction) trap).call(caller, handler, args);
+    }
+
+    private boolean checkExtensibility(boolean prevent) {
+        JSContext runningContext = resolveExecutionContext(null);
+        String operation = prevent ? "preventExtensions" : "isExtensible";
+        if (rejectRevoked(runningContext, operation)) {
+            return false;
+        }
+        JSObject object = (JSObject) target;
+        JSValue trap = getTrapMethod(operation, runningContext);
+        if (runningContext.hasPendingException()) {
+            return false;
+        }
+        if (trap instanceof JSUndefined) {
+            if (prevent) {
+                object.preventExtensions();
+                return true;
+            }
+            return object.isExtensible();
+        }
+        if (!(trap instanceof JSFunction function)) {
+            runningContext.throwTypeError(operation + " trap must be a function");
+            return false;
+        }
+        JSValue result = function.call(runningContext, handler, target);
+        boolean reported = JSTypeConversions.toBoolean(result) == JSBoolean.TRUE;
+        if (prevent) {
+            if (reported && object.isExtensible()) {
+                runningContext.throwTypeError(
+                        "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible");
+                return false;
+            }
+        } else if (reported != object.isExtensible()) {
+            runningContext.throwTypeError(
+                    "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is 'true')");
+            return false;
+        }
+        return reported;
     }
 
     /**
-     * Construct trap for constructor proxies.
-     * ES2020 9.5.14 [[Construct]]
+     * Construct trap for constructor proxies. ES2020 9.5.14 [[Construct]]
      */
     public JSValue construct(JSContext context, JSValue[] args, JSValue newTarget) {
-        if (revoked) {
-            throw new JSException(
-                    this.context.throwTypeError("Cannot perform 'construct' on a proxy that has been revoked"));
+        JSContext runningContext = resolveExecutionContext(context);
+        if (rejectRevoked(runningContext, "construct")) {
+            return null;
         }
 
         if (!JSTypeChecking.isConstructor(target)) {
-            throw new JSException(this.context.throwTypeError("target is not a constructor"));
+            return runningContext.rejectTypeError("target is not a constructor");
         }
 
-        JSValue trap = getTrapMethod("construct");
-        if (trap instanceof JSUndefined) {
-            // Forward to target constructor
-            if (target instanceof JSFunction targetFunc) {
-                // Would need constructor invocation support
-                throw new JSException(this.context.throwTypeError(
-                        "construct forwarding not yet implemented"));
-            }
-            throw new JSException(this.context.throwTypeError("target is not a constructor"));
+        JSValue trapFunc = getCallableTrap("construct", runningContext);
+        if (runningContext.hasPendingException()) {
+            return null;
         }
-
-        if (!(trap instanceof JSFunction trapFunc)) {
-            throw new JSException(this.context.throwTypeError("construct trap must be a function"));
+        if (trapFunc == null) {
+            // ES2024 10.5.13 [[Construct]] step 7:
+            // If trap is undefined, forward using full Construct(target, args, newTarget)
+            // semantics (including bound functions, proxies, and custom newTarget).
+            return JSReflectObject.constructWithNewTarget(runningContext, target, args, newTarget);
         }
 
         // Create arguments array
-        JSArray argArray = createArgumentsArray(args);
+        JSArray argArray = runningContext.createJSArray(args);
 
         // Call trap: handler.construct(target, argumentsList, newTarget)
-        JSValue[] trapArgs = new JSValue[] { target, argArray, newTarget };
-        JSValue result = trapFunc.call(context, handler, trapArgs);
+        JSValue[] trapArgs = new JSValue[]{target, argArray, newTarget};
+        JSValue result = callCallableTrap(runningContext, runningContext, trapFunc, trapArgs);
 
         // Result must be an object
         if (!(result instanceof JSObject)) {
-            throw new JSException(this.context.throwTypeError(
-                    "construct trap must return an object"));
+            return runningContext.rejectTypeError("construct trap must return an object");
         }
 
         return result;
     }
 
     /**
-     * Helper to create an arguments array from JSValue[].
+     * Private field operations must bypass proxy traps and operate on the proxy object itself.
      */
-    private JSArray createArgumentsArray(JSValue[] args) {
-        JSArray array = context.createJSArray(0, args.length);
-        for (int i = 0; i < args.length; i++) {
-            array.set(i, args[i]);
-        }
-        return array;
+    public void definePrivatePropertyDirect(JSPropertyKey key, JSPropertyDescriptor descriptor) {
+        super.defineProperty(key, descriptor);
     }
 
     /**
-     * Override defineProperty to intercept Object.defineProperty().
-     * ES2020 9.5.6 [[DefineOwnProperty]]
+     * Override defineProperty to route through proxy trap mechanism. ES2020 9.5.6 [[DefineOwnProperty]]
      */
     @Override
-    public void defineProperty(PropertyKey key, PropertyDescriptor descriptor) {
-        if (revoked) {
-            throw new JSException(
-                    context.throwTypeError("Cannot perform 'defineProperty' on a proxy that has been revoked"));
+    public boolean defineProperty(JSPropertyKey key, JSPropertyDescriptor descriptor) {
+        return definePropertyWithResult(resolveExecutionContext(null), key, descriptor);
+    }
+
+    public boolean definePropertyWithResult(JSContext context, JSPropertyKey key, JSPropertyDescriptor descriptor) {
+        JSContext runningContext = context != null ? context : this.context;
+        if (rejectRevoked(runningContext, "defineProperty")) {
+            return false;
         }
         // Since JSFunction extends JSObject, target is always a JSObject
         JSObject targetObj = (JSObject) target;
 
-        JSValue trap = getTrapMethod("defineProperty");
+        JSValue trap = handler.get(JSPropertyKey.fromString("defineProperty"));
+        if (runningContext.hasPendingException()) {
+            return false;
+        }
+        if (trap instanceof JSNull) {
+            trap = JSUndefined.INSTANCE;
+        }
         if (trap instanceof JSUndefined) {
-            targetObj.defineProperty(key, descriptor);
-            return;
+            return targetObj.defineProperty(key, descriptor);
         }
 
         if (!(trap instanceof JSFunction trapFunc)) {
-            throw new JSException(context.throwTypeError("defineProperty trap must be a function"));
+            runningContext.throwTypeError("defineProperty trap must be a function");
+            return false;
         }
 
         // Convert descriptor to object
-        JSObject descObj = fromPropertyDescriptor(descriptor);
+        JSObject descObj = descriptor.toPartialDescriptorObject(runningContext);
 
         // Call trap: handler.defineProperty(target, property, descriptor)
-        JSValue[] args = new JSValue[] {
-                target,
-                key.isString() ? new JSString(key.asString()) : key.asSymbol(),
-                descObj
-        };
-        JSValue result = trapFunc.call(context, handler, args);
+        JSValue[] args = new JSValue[]{target, toKeyValue(key), descObj};
+        JSValue result = trapFunc.call(runningContext, handler, args);
+        if (runningContext.hasPendingException()) {
+            return false;
+        }
 
         boolean boolResult = JSTypeConversions.toBoolean(result) == JSBoolean.TRUE;
         if (!boolResult) {
-            throw new JSException(context.throwTypeError("defineProperty returned false"));
+            return false;
         }
 
-        // Validate invariants
-        PropertyDescriptor targetDesc = targetObj.getOwnPropertyDescriptor(key);
-        boolean targetExtensible = targetObj.isExtensible();
+        JSPropertyDescriptor current = targetObj.getOwnPropertyDescriptor(key);
+        return ProxyDescriptorInvariants.validateDefinition(runningContext, key, descriptor, current,
+                targetObj.isExtensible());
+    }
 
-        boolean settingConfigFalse = descriptor.hasConfigurable() && !descriptor.isConfigurable();
-
-        if (targetDesc == null) {
-            // Property doesn't exist on target
-            if (!targetExtensible || settingConfigFalse) {
-                throw new JSException(context.throwTypeError(
-                        "'defineProperty' on proxy: trap returned truish for adding property '" +
-                                key.toPropertyString() +
-                                "'  to the non-extensible proxy target"));
-            }
-        } else {
-            // Property exists on target
-            if (!isCompatiblePropertyDescriptor(targetExtensible, descriptor, targetDesc)) {
-                throw new JSException(context.throwTypeError(
-                        "'defineProperty' on proxy: trap returned truish for adding property '" +
-                                key.toPropertyString() +
-                                "'  that is incompatible with the existing property in the proxy target"));
-            }
-            if (targetDesc.isConfigurable() && settingConfigFalse) {
-                throw new JSException(context.throwTypeError(
-                        "proxy: inconsistent defineProperty"));
-            }
-        }
+    public boolean definePropertyWithResult(JSPropertyKey key, JSPropertyDescriptor descriptor) {
+        return definePropertyWithResult(resolveExecutionContext(null), key, descriptor);
     }
 
     /**
      * Override delete to intercept property deletion.
      */
     @Override
-    public boolean delete(PropertyKey key) {
-        return delete(key, null);
-    }
-
-    @Override
-    public boolean delete(PropertyKey key, JSContext ctx) {
-        // Use the proxy's context, not the passed one
-        if (revoked) {
-            throw new JSException(context.throwTypeError("Cannot perform 'delete' on a proxy that has been revoked"));
+    public boolean delete(JSPropertyKey key, boolean throwOnFailure) {
+        JSContext runningContext = resolveExecutionContext(null);
+        boolean strictMode = throwOnFailure;
+        if (rejectRevoked(runningContext, "delete")) {
+            return false;
         }
 
-        // Check if handler has 'deleteProperty' trap
-        JSValue deleteTrap = handler.get("deleteProperty");
-        if (deleteTrap instanceof JSFunction deleteTrapFunc) {
-            // Call the trap: handler.deleteProperty(target, property)
-            JSValue[] args = new JSValue[] {
-                    target,
-                    key.isString() ? new JSString(key.asString()) : key.asSymbol()
-            };
-            JSValue result = deleteTrapFunc.call(context, handler, args);
+        JSObject targetObj = (JSObject) target;
+        JSValue deleteTrapFunc = getCallableTrap("deleteProperty", runningContext);
+        if (runningContext.hasPendingException()) {
+            return false;
+        }
+        if (deleteTrapFunc != null) {
+            JSValue[] args = new JSValue[]{target, toKeyValue(key)};
+            JSValue result = callCallableTrap(runningContext, runningContext, deleteTrapFunc, args);
             boolean success = JSTypeConversions.toBoolean(result) == JSBoolean.TRUE;
 
-            // Check invariant: cannot delete non-configurable properties
-            PropertyDescriptor targetDesc = ((JSObject) target).getOwnPropertyDescriptor(key);
-            if (success && targetDesc != null && !targetDesc.isConfigurable()) {
-                throw new JSException(context.throwTypeError(
-                        "'deleteProperty' on proxy: trap returned truish for property '" + key.asString()
-                                + "' which is non-configurable in the proxy target"));
+            if (success) {
+                return ProxyDescriptorInvariants.canHideProperty(runningContext, targetObj, key, true);
             }
-
-            if (!success && context.isStrictMode()) {
-                throw new JSException(context.throwTypeError(
-                        "'deleteProperty' on proxy: trap returned falsish for property '" + key.asString() + "'"));
+            if (strictMode) {
+                runningContext.throwTypeError("'deleteProperty' on proxy: trap returned falsish for property '"
+                        + key.toPropertyString() + "'");
+                return false;
             }
             return success;
         }
 
-        // No trap, forward to target (pass context for strict mode checking)
-        return ((JSObject) target).delete(key, context);
+        // No trap, forward to target.
+        return targetObj.delete(key, throwOnFailure);
     }
 
-    /**
-     * Helper to convert PropertyDescriptor to JSObject.
-     */
-    private JSObject fromPropertyDescriptor(PropertyDescriptor desc) {
-        JSObject obj = new JSObject();
-
-        if (desc.hasValue()) {
-            obj.set(PropertyKey.fromString("value"), desc.getValue());
-        }
-
-        if (desc.hasWritable()) {
-            obj.set(PropertyKey.fromString("writable"),
-                    desc.isWritable() ? JSBoolean.TRUE : JSBoolean.FALSE);
-        }
-
-        if (desc.hasEnumerable()) {
-            obj.set(PropertyKey.fromString("enumerable"),
-                    desc.isEnumerable() ? JSBoolean.TRUE : JSBoolean.FALSE);
-        }
-
-        if (desc.hasConfigurable()) {
-            obj.set(PropertyKey.fromString("configurable"),
-                    desc.isConfigurable() ? JSBoolean.TRUE : JSBoolean.FALSE);
-        }
-
-        if (desc.hasGetter()) {
-            obj.set(PropertyKey.fromString("get"), desc.getGetter());
-        }
-
-        if (desc.hasSetter()) {
-            obj.set(PropertyKey.fromString("set"), desc.getSetter());
-        }
-
-        return obj;
-    }
-
-    /**
-     * Override get to intercept property access by string.
-     */
     @Override
-    public JSValue get(String propertyName) {
-        return get(PropertyKey.fromString(propertyName));
+    public JSPropertyKey[] enumerableKeys() {
+        List<JSPropertyKey> ownKeys = getOwnPropertyKeys();
+        List<JSPropertyKey> enumerableKeys = new ArrayList<>(ownKeys.size());
+        for (JSPropertyKey key : ownKeys) {
+            JSPropertyDescriptor descriptor = getOwnPropertyDescriptor(key);
+            if (descriptor != null && descriptor.isEnumerable()) {
+                enumerableKeys.add(key);
+            }
+        }
+        return enumerableKeys.toArray(new JSPropertyKey[0]);
     }
 
     /**
@@ -325,32 +286,37 @@ public final class JSProxy extends JSObject {
      */
     @Override
     public JSValue get(int index) {
-        return get(PropertyKey.fromIndex(index));
+        return get(JSPropertyKey.fromIndex(index));
     }
 
     /**
      * Override get to intercept property access.
      */
     @Override
-    public JSValue get(PropertyKey key) {
-        return get(key, context);
-    }
-
-    /**
-     * Override get with context to intercept property access.
-     */
-    @Override
-    public JSValue get(PropertyKey key, JSContext context) {
+    public JSValue get(JSPropertyKey key) {
         // Use this proxy as the receiver
-        return get(key, context, this);
+        return getInternal(key, resolveExecutionContext(null), this);
     }
 
     /**
-     * Override get method with receiver tracking for prototype chain support.
+     * Override get to intercept property access by string.
      */
     @Override
-    protected JSValue get(PropertyKey key, JSContext context, JSObject receiver) {
-        return getInternal(key, context, receiver);
+    public JSValue get(String propertyName) {
+        return get(JSPropertyKey.fromString(propertyName));
+    }
+
+    private JSValue getCallableTrap(String trapName, JSContext runningContext) {
+        JSValue trap = getTrapMethod(trapName, runningContext);
+        if (JSTypeChecking.isUndefinedOrMissing(trap)) {
+            return null;
+        }
+        if (JSTypeChecking.isCallable(trap)) {
+            return trap;
+        }
+        String trapValue = JSTypeConversions.toJavaString(runningContext, trap);
+        return runningContext.rejectTypeError(
+                "'" + trapValue + "' returned for property '" + trapName + "' of object '#<Object>' is not a function");
     }
 
     public JSObject getHandler() {
@@ -358,260 +324,164 @@ public final class JSProxy extends JSObject {
     }
 
     /**
-     * Internal get implementation that accepts a receiver parameter for prototype
-     * chain support.
+     * Internal get implementation that accepts a receiver parameter for prototype chain support.
      */
-    private JSValue getInternal(PropertyKey key, JSContext context, JSObject receiver) {
-        if (revoked) {
-            String msgGet = "Cannot perform 'get' on a proxy that has been revoked";
-            String msgSet = "Cannot perform 'set' on a proxy that has been revoked";
-            throw new JSException(this.context.throwTypeError(msgGet + "; " + msgSet));
+    private JSValue getInternal(JSPropertyKey key, JSContext context, JSValue receiver) {
+        JSContext runningContext = resolveExecutionContext(context);
+        if (rejectRevoked(runningContext, "get")) {
+            return null;
         }
 
         // Check if handler has 'get' trap
-        JSValue getTrap = handler.get(PropertyKey.fromString("get"));
+        JSValue getTrap = handler.get(JSPropertyKey.GET);
+        if (runningContext.hasPendingException()) {
+            return null;
+        }
         if (getTrap != null && !(getTrap instanceof JSUndefined) && !(getTrap instanceof JSNull)) {
-            if (getTrap instanceof JSFunction getTrapFunc) {
-                // Call the trap: handler.get(target, property, receiver)
-                // Convert PropertyKey to JSValue for the trap
-                JSValue keyValue;
-                if (key.isString()) {
-                    keyValue = new JSString(key.asString());
-                } else if (key.isIndex()) {
-                    // Convert index to string as JavaScript does
-                    keyValue = new JSString(String.valueOf(key.getValue()));
-                } else {
-                    // Symbol
-                    keyValue = key.asSymbol();
+            if (JSTypeChecking.isCallable(getTrap)) {
+                JSValue[] args = new JSValue[]{target, toKeyValue(key), receiver};
+                JSValue trapResult = callTrapValue(runningContext, getTrap, handler, args);
+                if (runningContext.hasPendingException()) {
+                    return null;
                 }
 
-                JSValue[] args = new JSValue[] {
-                        target,
-                        keyValue,
-                        receiver // Use the receiver parameter instead of 'this'
-                };
-                JSValue trapResult = getTrapFunc.call(this.context, handler, args);
-
-                // Check invariant: non-configurable accessor without getter must return
-                // undefined
+                // Check invariant: non-configurable accessor without getter must return undefined
                 // Since JSFunction extends JSObject, target is always a JSObject
                 if (target instanceof JSObject targetObj) {
-                    PropertyDescriptor targetDesc = targetObj.getOwnPropertyDescriptor(key);
-                    if (targetDesc != null && !targetDesc.isConfigurable() &&
-                            targetDesc.isAccessorDescriptor() && targetDesc.getGetter() == null) {
+                    JSPropertyDescriptor targetDesc = targetObj.getOwnPropertyDescriptor(key);
+                    if (targetDesc != null && !targetDesc.isConfigurable() && targetDesc.isAccessorDescriptor()
+                            && targetDesc.getGetter() == null) {
                         // Non-configurable accessor without getter
                         if (!(trapResult instanceof JSUndefined)) {
                             String keyStr = key.isString() ? key.asString() : String.valueOf(key.getValue());
-                            throw new JSException(this.context.throwTypeError(
-                                    "'get' on proxy: property '" +
-                                            keyStr +
-                                            "' is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got '"
-                                            +
-                                            JSTypeConversions.toString(this.context, trapResult).value() +
-                                            "')"));
+                            return runningContext.rejectTypeError("'get' on proxy: property '" + keyStr
+                                    + "' is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got '"
+                                    + JSTypeConversions.toJavaString(runningContext, trapResult) + "')");
                         }
                     }
 
-                    // Check invariant: non-writable, non-configurable data property must return
-                    // same value
-                    if (targetDesc != null && targetDesc.isDataDescriptor() &&
-                            !targetDesc.isConfigurable() && !targetDesc.isWritable()) {
+                    // Check invariant: non-writable, non-configurable data property must return same value
+                    if (targetDesc != null && targetDesc.isDataDescriptor() && !targetDesc.isConfigurable()
+                            && !targetDesc.isWritable()) {
                         // Non-writable, non-configurable data property
                         if (!JSTypeConversions.strictEquals(trapResult, targetDesc.getValue())) {
                             String keyStr = key.isString() ? key.asString() : String.valueOf(key.getValue());
-                            throw new JSException(this.context.throwTypeError(
-                                    "'get' on proxy: property '" +
-                                            keyStr +
-                                            "' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '"
-                                            +
-                                            JSTypeConversions.toString(this.context, targetDesc.getValue()).value() +
-                                            "' but got '" +
-                                            JSTypeConversions.toString(this.context, trapResult).value() +
-                                            "')"));
+                            return runningContext.rejectTypeError("'get' on proxy: property '" + keyStr
+                                    + "' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '"
+                                    + JSTypeConversions.toJavaString(runningContext, targetDesc.getValue())
+                                    + "' but got '" + JSTypeConversions.toJavaString(runningContext, trapResult)
+                                    + "')");
                         }
                     }
                 }
                 return trapResult;
             } else {
-                throw new JSException(this.context.throwTypeError("'" + JSTypeConversions.toString(context, getTrap)
-                        + "' returned for property 'get' of object '#<Object>' is not a function"));
+                return runningContext.rejectTypeError("'" + JSTypeConversions.toString(runningContext, getTrap)
+                        + "' returned for property 'get' of object '#<Object>' is not a function");
             }
         }
         // No trap, forward to target
         // Following QuickJS js_proxy_get: forward to target
         // Since JSFunction now extends JSObject, all targets are JSObjects
         if (target instanceof JSObject targetObj) {
-            return targetObj.get(key, context != null ? context : this.context);
+            return targetObj.get(key, receiver);
         }
         return JSUndefined.INSTANCE;
     }
 
     /**
-     * Override getOwnPropertyDescriptor to intercept
-     * Object.getOwnPropertyDescriptor().
-     * ES2020 9.5.5 [[GetOwnProperty]]
+     * Private field operations must bypass proxy traps and operate on the proxy object itself.
+     */
+    public JSPropertyDescriptor getOwnPrivatePropertyDescriptorDirect(JSPropertyKey key) {
+        return super.getOwnPropertyDescriptorRaw(key);
+    }
+
+    /**
+     * Override getOwnPropertyDescriptor to intercept Object.getOwnPropertyDescriptor(). ES2020 9.5.5 [[GetOwnProperty]]
      */
     @Override
-    public PropertyDescriptor getOwnPropertyDescriptor(PropertyKey key) {
-        if (revoked) {
-            throw new JSException(context
-                    .throwTypeError("Cannot perform 'getOwnPropertyDescriptor' on a proxy that has been revoked"));
+    protected JSPropertyDescriptor getOwnPropertyDescriptorRaw(JSPropertyKey key) {
+        JSContext runningContext = resolveExecutionContext(null);
+        if (rejectRevoked(runningContext, "getOwnPropertyDescriptor")) {
+            return null;
         }
 
         JSObject targetObj = (JSObject) target;
 
-        JSValue trap = getTrapMethod("getOwnPropertyDescriptor");
+        JSValue trap = getTrapMethod("getOwnPropertyDescriptor", runningContext);
+        if (trap == null) {
+            return null;
+        }
         if (trap instanceof JSUndefined) {
             return targetObj.getOwnPropertyDescriptor(key);
         }
 
         if (!(trap instanceof JSFunction trapFunc)) {
-            throw new JSException(context.throwTypeError(
-                    "getOwnPropertyDescriptor trap must be a function"));
+            return runningContext.rejectTypeError("getOwnPropertyDescriptor trap must be a function");
         }
 
         // Call trap: handler.getOwnPropertyDescriptor(target, property)
-        JSValue[] args = new JSValue[] {
-                target,
-                key.isString() ? new JSString(key.asString()) : key.asSymbol()
-        };
-        JSValue trapResult = trapFunc.call(context, handler, args);
+        JSValue[] args = new JSValue[]{target, toKeyValue(key)};
+        JSValue trapResult = trapFunc.call(runningContext, handler, args);
 
         // Result must be undefined or object
         if (!(trapResult instanceof JSUndefined) && !(trapResult instanceof JSObject)) {
-            throw new JSException(context.throwTypeError(
-                    "getOwnPropertyDescriptor trap must return an object or undefined"));
+            return runningContext.rejectTypeError("getOwnPropertyDescriptor trap must return an object or undefined");
         }
 
-        PropertyDescriptor targetDesc = targetObj.getOwnPropertyDescriptor(key);
+        JSPropertyDescriptor targetDesc = targetObj.getOwnPropertyDescriptor(key);
         boolean targetExtensible = targetObj.isExtensible();
 
         if (trapResult instanceof JSUndefined) {
             // Invariant: cannot return undefined for non-configurable property
             if (targetDesc != null && !targetDesc.isConfigurable()) {
-                throw new JSException(context.throwTypeError(
-                        "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property '" +
-                                key.toPropertyString() +
-                                "' which is non-configurable in the proxy target"));
+                return runningContext
+                        .rejectTypeError("'getOwnPropertyDescriptor' on proxy: trap returned undefined for property '"
+                                + key.toPropertyString() + "' which is non-configurable in the proxy target");
             }
-            // Invariant: cannot return undefined if target is non-extensible and has
-            // property
+            // Invariant: cannot return undefined if target is non-extensible and has property
             if (!targetExtensible && targetDesc != null) {
-                throw new JSException(context.throwTypeError(
-                        "proxy: inconsistent getOwnPropertyDescriptor"));
+                return runningContext.rejectTypeError("proxy: inconsistent getOwnPropertyDescriptor");
             }
             return null;
         }
 
-        // Convert result to PropertyDescriptor
-        PropertyDescriptor resultDesc = toPropertyDescriptor((JSObject) trapResult);
-
-        // Validate against target descriptor
-        if (targetDesc != null) {
-            if (!isCompatiblePropertyDescriptor(targetExtensible, resultDesc, targetDesc)) {
-                throw new JSException(context.throwTypeError(
-                        "proxy: inconsistent getOwnPropertyDescriptor"));
-            }
-            // Invariant: cannot return configurable for non-configurable property
-            if (!targetDesc.isConfigurable() && resultDesc.isConfigurable()) {
-                throw new JSException(context.throwTypeError(
-                        "proxy: inconsistent getOwnPropertyDescriptor"));
-            }
-        } else {
-            // Invariant: cannot return non-configurable if property doesn't exist on
-            // non-extensible target
-            if (!targetExtensible) {
-                throw new JSException(context.throwTypeError(
-                        "proxy: inconsistent getOwnPropertyDescriptor"));
-            }
+        // Convert result to JSPropertyDescriptor
+        JSPropertyDescriptor resultDesc = toPropertyDescriptor((JSObject) trapResult);
+        if (runningContext.hasPendingException()) {
+            return null;
         }
 
+        if (!ProxyDescriptorInvariants.canReport(resultDesc, targetDesc, targetExtensible)) {
+            return runningContext.rejectTypeError("proxy: inconsistent getOwnPropertyDescriptor");
+        }
         return resultDesc;
     }
 
     /**
-     * Override getOwnPropertyKeys to intercept Object.keys(), etc.
-     * This follows QuickJS js_proxy_getOwnPropertyNames implementation.
+     * Override getOwnPropertyKeys to intercept Object.keys(), etc. This follows QuickJS js_proxy_getOwnPropertyNames
+     * implementation.
+     * <p>
+     * A failing trap reports the error through the context's pending exception and returns an empty list. Returning
+     * {@code null} instead would make every one of the ~35 callers of {@link JSObject#getOwnPropertyKeys()} throw a
+     * {@link NullPointerException}, which the VM then reports as an opaque internal error rather than as the trap's own
+     * {@code TypeError}.
      */
     @Override
-    public List<PropertyKey> getOwnPropertyKeys() {
-        if (revoked) {
-            throw new JSException(
-                    context.throwTypeError("Cannot perform 'getOwnPropertyKeys' on a proxy that has been revoked"));
+    public List<JSPropertyKey> getOwnPropertyKeys() {
+        JSContext runningContext = resolveExecutionContext(null);
+        if (rejectRevoked(runningContext, "getOwnPropertyKeys")) {
+            return new ArrayList<>();
         }
 
-        // Check if handler has 'ownKeys' trap
-        JSValue ownKeysTrap = handler.get("ownKeys");
-        if (ownKeysTrap instanceof JSFunction ownKeysTrapFunc) {
-            // Call the trap: handler.ownKeys(target)
-            JSValue[] args = new JSValue[] { target };
-            JSValue result = ownKeysTrapFunc.call(context, handler, args);
+        JSValue ownKeysTrapFunc = getCallableTrap("ownKeys", runningContext);
+        if (runningContext.hasPendingException()) {
+            return new ArrayList<>();
+        }
+        if (ownKeysTrapFunc != null) {
+            JSValue result = callCallableTrap(runningContext, runningContext, ownKeysTrapFunc, new JSValue[]{target});
 
-            // Result must be array-like
-            if (!(result instanceof JSObject resultObj)) {
-                throw new JSException(context.throwTypeError(
-                        "ownKeys trap result must be an object"));
-            }
-
-            // Get the length property
-            JSValue lengthValue = resultObj.get("length");
-            if (!(lengthValue instanceof JSNumber lengthNum)) {
-                throw new JSException(context.throwTypeError(
-                        "ownKeys trap result must have a length property"));
-            }
-
-            int length = (int) lengthNum.value();
-            List<PropertyKey> keys = new ArrayList<>(length);
-
-            // Convert result to PropertyKey list
-            for (int i = 0; i < length; i++) {
-                JSValue keyValue = resultObj.get(i);
-                if (keyValue instanceof JSString str) {
-                    keys.add(PropertyKey.fromString(str.value()));
-                } else if (keyValue instanceof JSSymbol sym) {
-                    keys.add(PropertyKey.fromSymbol(sym));
-                } else {
-                    throw new JSException(context.throwTypeError(
-                            "ownKeys trap result must contain only strings or symbols"));
-                }
-            }
-
-            // Check for duplicate properties
-            Set<PropertyKey> propertyKeySet = new HashSet<>();
-            for (PropertyKey key : keys) {
-                if (!propertyKeySet.add(key)) {
-                    throw new JSException(context.throwTypeError(
-                            "'ownKeys' on proxy: trap returned duplicate entries"));
-                }
-            }
-
-            // Validate invariants
-            JSObject targetObj = (JSObject) target;
-            List<PropertyKey> targetKeys = targetObj.getOwnPropertyKeys();
-            boolean targetExtensible = targetObj.isExtensible();
-
-            // Check that all non-configurable own properties are included
-            for (PropertyKey targetKey : targetKeys) {
-                PropertyDescriptor desc = targetObj.getOwnPropertyDescriptor(targetKey);
-                if (desc != null && !desc.isConfigurable()) {
-                    if (!keys.contains(targetKey)) {
-                        throw new JSException(context.throwTypeError(
-                                "'ownKeys' on proxy: trap result did not include '" + targetKey.asString() + "'"));
-                    }
-                }
-            }
-
-            // If target is not extensible, result must not include extra keys
-            if (!targetExtensible) {
-                for (PropertyKey key : keys) {
-                    if (!targetKeys.contains(key)) {
-                        throw new JSException(context.throwTypeError(
-                                "'ownKeys' on proxy: trap returned extra key '" + key.asString() + "'"));
-                    }
-                }
-            }
-
-            return keys;
+            return ProxyOwnKeys.read(runningContext, (JSObject) target, result);
         }
 
         // No trap, forward to target
@@ -619,47 +489,49 @@ public final class JSProxy extends JSObject {
     }
 
     /**
-     * Override getPrototype to intercept Object.getPrototypeOf().
-     * ES2020 9.5.1 [[GetPrototypeOf]]
+     * Override getPrototype to intercept Object.getPrototypeOf(). ES2020 9.5.1 [[GetPrototypeOf]]
      */
     @Override
     public JSObject getPrototype() {
-        if (revoked) {
-            throw new JSException(
-                    context.throwTypeError("Cannot perform 'getPrototype' on a proxy that has been revoked"));
+        JSContext runningContext = resolveExecutionContext(null);
+        if (rejectRevoked(runningContext, "getPrototype")) {
+            return null;
         }
 
         JSObject targetObj = (JSObject) target;
 
-        JSValue trap = getTrapMethod("getPrototypeOf");
+        JSValue trap = getTrapMethod("getPrototypeOf", runningContext);
+        if (trap == null) {
+            return null;
+        }
         if (trap instanceof JSUndefined) {
             return targetObj.getPrototype();
         }
 
-        if (!(trap instanceof JSFunction trapFunc)) {
-            throw new JSException(context.throwTypeError("getPrototypeOf trap must be a function"));
+        if (!JSTypeChecking.isCallable(trap)) {
+            return runningContext.rejectTypeError("getPrototypeOf trap must be a function");
         }
 
         // Call trap: handler.getPrototypeOf(target)
-        JSValue[] args = new JSValue[] { target };
-        JSValue result = trapFunc.call(context, handler, args);
+        JSValue[] args = new JSValue[]{target};
+        JSValue result = callTrapValue(runningContext, trap, handler, args);
 
         // Validate result is null or object
         if (!(result instanceof JSNull) && !(result instanceof JSObject)) {
-            throw new JSException(context.throwTypeError(
-                    "proxy getPrototypeOf handler must return an object or null"));
+            return runningContext.rejectTypeError("proxy getPrototypeOf handler must return an object or null");
         }
+        JSObject handlerPrototype = result instanceof JSNull ? null : (JSObject) result;
 
         // Check invariants if target is not extensible
         if (!targetObj.isExtensible()) {
             JSObject targetProto = targetObj.getPrototype();
-            if (!sameValue(targetProto, result)) {
-                throw new JSException(context.throwTypeError(
-                        "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype"));
+            if (!sameValue(targetProto, handlerPrototype)) {
+                return runningContext.rejectTypeError(
+                        "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype");
             }
         }
 
-        return (result instanceof JSNull) ? null : (JSObject) result;
+        return handlerPrototype;
     }
 
     public JSValue getTarget() {
@@ -667,17 +539,21 @@ public final class JSProxy extends JSObject {
     }
 
     /**
-     * Helper to get a trap method from the handler.
-     * Returns null if handler is null/undefined.
-     * Following QuickJS get_proxy_method().
+     * Read a trap from the handler, following QuickJS get_proxy_method(). A getter on the handler runs in its own realm
+     * and leaves its error in the executing context.
+     *
+     * @return the trap, undefined for none; null with the exception pending when the proxy is revoked or reading the
+     *         trap threw
      */
-    private JSValue getTrapMethod(String trapName) {
-        if (revoked) {
-            throw new JSException(
-                    context.throwTypeError("Cannot perform 'getTrapMethod' on a proxy that has been revoked"));
+    private JSValue getTrapMethod(String trapName, JSContext runningContext) {
+        if (rejectRevoked(runningContext, "getTrapMethod")) {
+            return null;
         }
 
-        JSValue method = handler.get(trapName);
+        JSValue method = handler.get(JSPropertyKey.fromString(trapName));
+        if (runningContext.hasPendingException()) {
+            return null;
+        }
         // Treat null as undefined
         if (method instanceof JSNull) {
             return JSUndefined.INSTANCE;
@@ -686,143 +562,74 @@ public final class JSProxy extends JSObject {
     }
 
     /**
+     * Override get method with receiver tracking for prototype chain support.
+     */
+    @Override
+    protected JSValue getWithReceiver(JSPropertyKey key, JSValue receiver, int depth) {
+        return getInternal(key, resolveExecutionContext(null), receiver);
+    }
+
+    /**
      * Override has to intercept 'in' operator.
      */
     @Override
-    public boolean has(PropertyKey key) {
-        if (revoked) {
-            throw new JSException(context.throwTypeError("Cannot perform 'has' on a proxy that has been revoked"));
+    protected boolean has(JSPropertyKey key, int depth) {
+        JSContext runningContext = resolveExecutionContext(null);
+        if (rejectRevoked(runningContext, "has")) {
+            return false;
         }
 
-        // Check if handler has 'has' trap
-        JSValue hasTrap = handler.get("has");
-        if (hasTrap instanceof JSFunction hasTrapFunc) {
-            // Call the trap: handler.has(target, property)
-            JSValue[] args = new JSValue[] {
-                    target,
-                    key.isString() ? new JSString(key.asString()) : key.asSymbol()
-            };
-            JSValue result = hasTrapFunc.call(context, handler, args);
+        JSObject targetObj = (JSObject) target;
+        JSValue hasTrapFunc = getCallableTrap("has", runningContext);
+        if (runningContext.hasPendingException()) {
+            return false;
+        }
+        if (hasTrapFunc != null) {
+            JSValue[] args = new JSValue[]{target, toKeyValue(key)};
+            JSValue result = callCallableTrap(runningContext, runningContext, hasTrapFunc, args);
             boolean trapResult = JSTypeConversions.toBoolean(result) == JSBoolean.TRUE;
 
-            // Check invariant: non-configurable properties must be reported as present
-            PropertyDescriptor targetDesc = ((JSObject) target).getOwnPropertyDescriptor(key);
-            if (targetDesc != null && !targetDesc.isConfigurable() && !trapResult) {
-                throw new JSException(context.throwTypeError(
-                        "'has' on proxy: trap returned falsish for property '" + key.asString()
-                                + "' which exists in the proxy target as non-configurable"));
+            if (!trapResult) {
+                ProxyDescriptorInvariants.canHideProperty(runningContext, targetObj, key, false);
             }
-
-            // Check invariant: if target is not extensible, trap result must match target's
-            // has
-            JSObject targetObj = (JSObject) target;
-            if (!targetObj.isExtensible() && trapResult != targetObj.has(key)) {
-                throw new JSException(context.throwTypeError(
-                        "'has' on proxy: trap returned " + (trapResult ? "truish" : "falsish") + " for property '"
-                                + key.asString() + "' but the proxy target is not extensible"));
-            }
-
             return trapResult;
         }
 
         // No trap, forward to target
-        return ((JSObject) target).has(key);
+        return targetObj.has(key);
     }
 
     /**
-     * Check if two descriptors are compatible.
-     * Following ES2020 ValidateAndApplyPropertyDescriptor logic.
+     * Private field operations must bypass proxy traps and operate on the proxy object itself.
      */
-    private boolean isCompatiblePropertyDescriptor(boolean extensible,
-            PropertyDescriptor desc,
-            PropertyDescriptor current) {
-        // If current is undefined, check extensibility
-        if (current == null) {
-            return extensible;
-        }
+    public boolean hasOwnPrivatePropertyDirect(JSPropertyKey key) {
+        return super.getOwnPropertyDescriptorRaw(key) != null;
+    }
 
-        // If desc is empty, it's compatible
-        if (!desc.hasValue() && !desc.hasWritable() &&
-                !desc.hasGetter() && !desc.hasSetter() &&
-                !desc.hasEnumerable() && !desc.hasConfigurable()) {
-            return true;
-        }
+    @Override
+    public boolean hasOwnProperty(JSPropertyKey key) {
+        return getOwnPropertyDescriptor(key) != null;
+    }
 
-        // If current is not configurable
-        if (!current.isConfigurable()) {
-            if (desc.hasConfigurable() && desc.isConfigurable()) {
-                return false;
-            }
-            if (desc.hasEnumerable() && desc.isEnumerable() != current.isEnumerable()) {
-                return false;
-            }
-        }
-
-        // Check if converting between data and accessor
-        boolean descIsAccessor = desc.hasGetter() || desc.hasSetter();
-        boolean currentIsAccessor = current.hasGetter() || current.hasSetter();
-
-        if (descIsAccessor != currentIsAccessor) {
-            return current.isConfigurable();
-        }
-
-        // Both are data descriptors
-        if (!descIsAccessor) {
-            if (!current.isConfigurable() && !current.isWritable()) {
-                if (desc.hasWritable() && desc.isWritable()) {
-                    return false;
-                }
-                return !desc.hasValue() || sameValue(desc.getValue(), current.getValue());
-            }
-        } else {
-            // Both are accessor descriptors
-            if (!current.isConfigurable()) {
-                if (desc.hasGetter() && !sameValue(desc.getGetter(), current.getGetter())) {
-                    return false;
-                }
-                return !desc.hasSetter() || sameValue(desc.getSetter(), current.getSetter());
-            }
-        }
-
+    /**
+     * A proxy's traps decide the whole lookup, so a proxy in someone else's prototype chain is always dispatched to
+     * rather than walked through.
+     *
+     * @param key
+     *            the property being looked up
+     * @return always true
+     */
+    @Override
+    protected boolean interceptsPropertyLookup(JSPropertyKey key) {
         return true;
     }
 
     /**
-     * Override isExtensible to intercept Object.isExtensible().
-     * ES2020 9.5.3 [[IsExtensible]]
+     * Override isExtensible to intercept Object.isExtensible(). ES2020 9.5.3 [[IsExtensible]]
      */
     @Override
     public boolean isExtensible() {
-        if (revoked) {
-            throw new JSException(
-                    context.throwTypeError("Cannot perform 'isExtensible' on a proxy that has been revoked"));
-        }
-
-        JSObject targetObj = (JSObject) target;
-
-        JSValue trap = getTrapMethod("isExtensible");
-        if (trap instanceof JSUndefined) {
-            return targetObj.isExtensible();
-        }
-
-        if (!(trap instanceof JSFunction trapFunc)) {
-            throw new JSException(context.throwTypeError("isExtensible trap must be a function"));
-        }
-
-        // Call trap: handler.isExtensible(target)
-        JSValue[] args = new JSValue[] { target };
-        JSValue result = trapFunc.call(context, handler, args);
-
-        boolean boolResult = JSTypeConversions.toBoolean(result) == JSBoolean.TRUE;
-        boolean targetExtensible = targetObj.isExtensible();
-
-        // Invariant: result must match target's extensibility
-        if (boolResult != targetExtensible) {
-            throw new JSException(context.throwTypeError(
-                    "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is 'true')"));
-        }
-
-        return boolResult;
+        return checkExtensibility(false);
     }
 
     /**
@@ -838,101 +645,116 @@ public final class JSProxy extends JSObject {
      * Override ownPropertyKeys to use getOwnPropertyKeys.
      */
     @Override
-    public PropertyKey[] ownPropertyKeys() {
-        List<PropertyKey> keys = getOwnPropertyKeys();
-        return keys.toArray(new PropertyKey[0]);
+    public JSPropertyKey[] ownPropertyKeys() {
+        List<JSPropertyKey> keys = getOwnPropertyKeys();
+        return keys.toArray(new JSPropertyKey[0]);
     }
 
     /**
-     * Override preventExtensions to intercept Object.preventExtensions().
-     * ES2020 9.5.4 [[PreventExtensions]]
+     * Override preventExtensions to intercept Object.preventExtensions(). ES2020 9.5.4 [[PreventExtensions]]
      */
     @Override
     public void preventExtensions() {
-        if (revoked) {
-            throw new JSException(
-                    context.throwTypeError("Cannot perform 'preventExtensions' on a proxy that has been revoked"));
+        JSContext runningContext = resolveExecutionContext(null);
+        boolean success = preventExtensionsWithResult();
+        if (runningContext.hasPendingException()) {
+            return;
+        }
+        if (!success) {
+            runningContext.throwTypeError("'preventExtensions' on proxy: trap returned falsish");
+        }
+    }
+
+    public boolean preventExtensionsWithResult() {
+        return checkExtensibility(true);
+    }
+
+    /**
+     * Context-aware assignment entry point used by VM/Reflect paths that must preserve current execution realm for
+     * TypeError construction.
+     */
+    public void proxySet(JSContext runningContext, JSPropertyKey key, JSValue value) {
+        proxySetInternal(runningContext, key, value, this, true);
+    }
+
+    public void proxySet(JSContext runningContext, JSPropertyKey key, JSValue value, JSObject receiver) {
+        proxySetInternal(runningContext, key, value, receiver, true);
+    }
+
+    private boolean proxySetInternal(JSContext runningContext, JSPropertyKey key, JSValue value, JSValue receiver,
+            boolean throwOnFailure) {
+        JSContext effectiveContext = resolveExecutionContext(runningContext);
+        if (rejectRevoked(effectiveContext, "set")) {
+            return false;
         }
 
         JSObject targetObj = (JSObject) target;
-
-        JSValue trap = getTrapMethod("preventExtensions");
-        if (trap instanceof JSUndefined) {
-            targetObj.preventExtensions();
-            return;
+        JSContext trapContext = resolveExecutionContext(null);
+        JSValue setTrapFunc = getCallableTrap("set", trapContext);
+        if (effectiveContext.hasPendingException()) {
+            return false;
         }
+        if (setTrapFunc != null) {
+            JSValue[] args = new JSValue[]{target, toKeyValue(key), value, receiver};
+            JSValue result = callCallableTrap(effectiveContext, trapContext, setTrapFunc, args);
+            boolean trapResult = JSTypeConversions.toBoolean(result) == JSBoolean.TRUE;
 
-        if (!(trap instanceof JSFunction trapFunc)) {
-            throw new JSException(context.throwTypeError("preventExtensions trap must be a function"));
-        }
-
-        // Call trap: handler.preventExtensions(target)
-        JSValue[] args = new JSValue[] { target };
-        JSValue result = trapFunc.call(context, handler, args);
-
-        boolean boolResult = JSTypeConversions.toBoolean(result) == JSBoolean.TRUE;
-        if (boolResult) {
-            // Invariant: if trap returns true, target must be non-extensible
-            if (targetObj.isExtensible()) {
-                throw new JSException(context.throwTypeError(
-                        "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible"));
+            if (!trapResult) {
+                if (throwOnFailure && effectiveContext.isStrictMode()) {
+                    effectiveContext.throwTypeError(
+                            "'set' on proxy: trap returned falsish for property '" + key.toPropertyString() + "'");
+                }
+                return false;
             }
-        } else {
-            throw new JSException(context.throwTypeError("'preventExtensions' on proxy: trap returned falsish"));
+
+            JSPropertyDescriptor targetDesc = targetObj.getOwnPropertyDescriptor(key);
+            if (targetDesc != null) {
+                if (targetDesc.isDataDescriptor() && !targetDesc.isConfigurable() && !targetDesc.isWritable()) {
+                    if (!sameValue(targetDesc.getValue(), value)) {
+                        effectiveContext.throwTypeError("'set' on proxy: trap returned truish for property '"
+                                + key.toPropertyString()
+                                + "' which exists in the proxy target as a non-configurable and non-writable data property with a different value");
+                        return false;
+                    }
+                } else if (targetDesc.isAccessorDescriptor() && !targetDesc.isConfigurable()
+                        && targetDesc.getSetter() == null) {
+                    effectiveContext.throwTypeError("'set' on proxy: trap returned truish for property '"
+                            + key.toPropertyString()
+                            + "' which exists in the proxy target as a non-configurable and non-writable accessor property without a setter");
+                    return false;
+                }
+            }
+            return true;
         }
+
+        boolean success = targetObj.setWithResult(key, value, receiver);
+        if (!success && throwOnFailure && effectiveContext.isStrictMode()) {
+            effectiveContext.throwTypeError(
+                    "'set' on proxy: trap returned falsish for property '" + key.toPropertyString() + "'");
+        }
+        return success;
+    }
+
+    public boolean proxySetWithReceiver(JSPropertyKey key, JSValue value, JSValue receiver) {
+        return proxySetInternal(resolveExecutionContext(null), key, value, receiver, false);
+    }
+
+    private boolean rejectRevoked(JSContext runningContext, String operation) {
+        if (revoked) {
+            runningContext.throwTypeError("Cannot perform '" + operation + "' on a proxy that has been revoked");
+        }
+        return revoked;
+    }
+
+    private JSContext resolveExecutionContext(JSContext explicitContext) {
+        return explicitContext != null ? explicitContext : context.getRunningContext();
     }
 
     /**
-     * Revoke this proxy.
-     * After revocation, all proxy operations will throw TypeError.
-     * ES2020 26.2.2.1.1
+     * Revoke this proxy. After revocation, all proxy operations will throw TypeError. ES2020 26.2.2.1.1
      */
     public void revoke() {
         this.revoked = true;
-    }
-
-    /**
-     * SameValue comparison (ES2020 7.2.10).
-     */
-    private boolean sameValue(Object a, Object b) {
-        if (a == b) {
-            return true;
-        }
-        if (a == null || b == null) {
-            return false;
-        }
-        if (a instanceof JSValue valA && b instanceof JSValue valB) {
-            // Simplified comparison - should use full SameValue algorithm
-            if (valA instanceof JSNumber numA && valB instanceof JSNumber numB) {
-                double da = numA.value();
-                double db = numB.value();
-                // Handle NaN case
-                if (Double.isNaN(da) && Double.isNaN(db)) {
-                    return true;
-                }
-                // Handle -0 vs +0
-                if (da == 0 && db == 0) {
-                    return Double.doubleToRawLongBits(da) == Double.doubleToRawLongBits(db);
-                }
-                return da == db;
-            }
-            if (valA instanceof JSString strA && valB instanceof JSString strB) {
-                return strA.value().equals(strB.value());
-            }
-            if (valA instanceof JSBoolean boolA && valB instanceof JSBoolean boolB) {
-                return boolA == boolB;
-            }
-            return valA == valB;
-        }
-        return a.equals(b);
-    }
-
-    /**
-     * Override set to intercept property assignment by string.
-     */
-    @Override
-    public void set(String propertyName, JSValue value) {
-        set(PropertyKey.fromString(propertyName), value);
     }
 
     /**
@@ -940,79 +762,71 @@ public final class JSProxy extends JSObject {
      */
     @Override
     public void set(int index, JSValue value) {
-        set(PropertyKey.fromIndex(index), value);
+        set(JSPropertyKey.fromIndex(index), value);
     }
 
     /**
      * Override set to intercept property assignment.
      */
     @Override
-    public void set(PropertyKey key, JSValue value) {
-        set(key, value, context);
+    public void set(JSPropertyKey key, JSValue value) {
+        proxySetInternal(resolveExecutionContext(null), key, value, this, true);
     }
 
     /**
-     * Override set with context to intercept property assignment.
+     * Override set to intercept property assignment by string.
      */
     @Override
-    public void set(PropertyKey key, JSValue value, JSContext context) {
-        if (revoked) {
-            String msgGet = "Cannot perform 'get' on a proxy that has been revoked";
-            String msgSet = "Cannot perform 'set' on a proxy that has been revoked";
-            throw new JSException(this.context.throwTypeError(msgGet + "; " + msgSet));
-        }
-
-        // Check if handler has 'set' trap
-        JSValue setTrap = handler.get("set");
-        if (setTrap instanceof JSFunction setTrapFunc) {
-            // Call the trap: handler.set(target, property, value, receiver)
-            JSValue[] args = new JSValue[] {
-                    target,
-                    key.isString() ? new JSString(key.asString()) : key.asSymbol(),
-                    value,
-                    this
-            };
-            JSValue result = setTrapFunc.call(this.context, handler, args);
-
-            // Check if trap returned falsy in strict mode
-            if (this.context.isStrictMode() && JSTypeConversions.toBoolean(result) != JSBoolean.TRUE) {
-                throw new JSException(this.context.throwTypeError(
-                        "'set' on proxy: trap returned falsish for property '" + key.asString() + "'"));
-            }
-            return;
-        }
-
-        // No trap, forward to target
-        ((JSObject) target).set(key, value, context != null ? context : this.context);
+    public void set(String propertyName, JSValue value) {
+        set(JSPropertyKey.fromString(propertyName), value);
     }
 
     /**
-     * Override setPrototype to intercept Object.setPrototypeOf().
-     * ES2020 9.5.2 [[SetPrototypeOf]]
+     * Private field operations must bypass proxy traps and operate on the proxy object itself.
+     */
+    public void setPrivatePropertyDirect(JSPropertyKey key, JSValue value) {
+        super.setPrivatePropertyDirect(key, value);
+    }
+
+    /**
+     * Override setPrototype to intercept Object.setPrototypeOf(). ES2020 9.5.2 [[SetPrototypeOf]]
      */
     @Override
     public void setPrototype(JSObject proto) {
-        if (revoked) {
-            throw new JSException(
-                    context.throwTypeError("Cannot perform 'setPrototype' on a proxy that has been revoked"));
+        JSContext runningContext = resolveExecutionContext(null);
+        boolean success = setPrototypeWithResult(proto);
+        if (runningContext.hasPendingException()) {
+            return;
+        }
+        if (!success) {
+            runningContext.throwTypeError("'setPrototypeOf' on proxy: trap returned falsish");
+        }
+    }
+
+    public boolean setPrototypeWithResult(JSObject proto) {
+        JSContext runningContext = resolveExecutionContext(null);
+        if (rejectRevoked(runningContext, "setPrototype")) {
+            return false;
         }
 
         JSObject targetObj = (JSObject) target;
 
-        JSValue trap = getTrapMethod("setPrototypeOf");
-        if (trap instanceof JSUndefined) {
-            // No trap - forward to target per ES2020 9.5.2 step 5
-            targetObj.setPrototype(proto);
-            return;
+        JSValue trapFunc = getCallableTrap("setPrototypeOf", runningContext);
+        if (runningContext.hasPendingException()) {
+            return false;
         }
-
-        if (!(trap instanceof JSFunction trapFunc)) {
-            throw new JSException(context.throwTypeError("setPrototypeOf trap must be a function"));
+        if (trapFunc == null) {
+            // No trap - forward to target per ES2020 9.5.2 step 5
+            if (targetObj instanceof JSProxy targetProxy) {
+                return targetProxy.setPrototypeWithResult(proto);
+            }
+            JSObject.SetPrototypeResult result = targetObj.setPrototypeChecked(proto);
+            return result == JSObject.SetPrototypeResult.SUCCESS;
         }
 
         // Call trap: handler.setPrototypeOf(target, proto)
-        JSValue[] args = new JSValue[] { target, proto == null ? JSNull.INSTANCE : proto };
-        JSValue result = trapFunc.call(context, handler, args);
+        JSValue[] args = new JSValue[]{target, proto == null ? JSNull.INSTANCE : proto};
+        JSValue result = callCallableTrap(runningContext, runningContext, trapFunc, args);
 
         // Convert to boolean
         boolean boolResult = JSTypeConversions.toBoolean(result).isBooleanTrue();
@@ -1021,61 +835,75 @@ public final class JSProxy extends JSObject {
             if (!targetObj.isExtensible()) {
                 JSObject targetProto = targetObj.getPrototype();
                 if (!sameValue(targetProto, proto)) {
-                    throw new JSException(context.throwTypeError(
-                            "'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target"));
+                    runningContext.throwTypeError(
+                            "'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target");
+                    return false;
                 }
             }
-        } else {
-            throw new JSException(context
-                    .throwTypeError("'setPrototypeOf' on proxy: trap returned falsish for property 'undefined'"));
         }
+        return boolResult;
+    }
+
+    @Override
+    public boolean setWithResult(JSPropertyKey key, JSValue value) {
+        return proxySetInternal(resolveExecutionContext(null), key, value, this, false);
+    }
+
+    @Override
+    public boolean setWithResult(JSPropertyKey key, JSValue value, JSObject receiver) {
+        return proxySetInternal(resolveExecutionContext(null), key, value, receiver, false);
+    }
+
+    @Override
+    public boolean setWithResult(JSPropertyKey key, JSValue value, JSValue receiver) {
+        return proxySetInternal(resolveExecutionContext(null), key, value, receiver, false);
+    }
+
+    private JSValue toKeyValue(JSPropertyKey key) {
+        if (key.isSymbol()) {
+            return key.asSymbol();
+        }
+        return new JSString(key.toPropertyString());
     }
 
     /**
-     * Helper to convert JSObject to PropertyDescriptor.
+     * Helper to convert JSObject to JSPropertyDescriptor.
      */
-    private PropertyDescriptor toPropertyDescriptor(JSObject obj) {
-        PropertyDescriptor desc = new PropertyDescriptor();
-
-        JSValue value = obj.get("value");
-        if (!(value instanceof JSUndefined)) {
-            desc.setValue(value);
-        }
-
-        JSValue writable = obj.get("writable");
-        if (!(writable instanceof JSUndefined)) {
-            desc.setWritable(JSTypeConversions.toBoolean(writable) == JSBoolean.TRUE);
-        }
-
-        JSValue enumerable = obj.get("enumerable");
-        if (!(enumerable instanceof JSUndefined)) {
-            desc.setEnumerable(JSTypeConversions.toBoolean(enumerable) == JSBoolean.TRUE);
-        }
-
-        JSValue configurable = obj.get("configurable");
-        if (!(configurable instanceof JSUndefined)) {
-            desc.setConfigurable(JSTypeConversions.toBoolean(configurable) == JSBoolean.TRUE);
-        }
-
-        JSValue get = obj.get("get");
-        if (!(get instanceof JSUndefined)) {
-            if (get instanceof JSFunction getFunc) {
-                desc.setGetter(getFunc);
-            }
-        }
-
-        JSValue set = obj.get("set");
-        if (!(set instanceof JSUndefined)) {
-            if (set instanceof JSFunction setFunc) {
-                desc.setSetter(setFunc);
-            }
-        }
-
-        return desc;
+    private JSPropertyDescriptor toPropertyDescriptor(JSObject obj) {
+        return JSPropertyDescriptor.fromDescriptorObject(resolveExecutionContext(null), obj, false);
     }
 
     @Override
     public String toString() {
         return "[object Proxy]";
+    }
+
+    /**
+     * Call a trap value that may be a JSFunction or a callable JSProxy.
+     */
+    private static JSValue callTrapValue(JSContext context, JSValue trap, JSValue thisArg, JSValue[] args) {
+        if (trap instanceof JSFunction trapFunc) {
+            return trapFunc.call(context, thisArg, args);
+        }
+        if (trap instanceof JSProxy trapProxy) {
+            return trapProxy.apply(context, thisArg, args);
+        }
+        return context.rejectTypeError("trap is not a function");
+    }
+
+    public static JSObject create(JSContext context, JSValue... args) {
+        // Proxy requires exactly 2 arguments: target and handler
+        if (args.length < 2) {
+            return context.throwTypeError("Cannot create proxy with a non-object as target or handler");
+        }
+        // Target must be an object (since JSFunction extends JSObject, this covers both)
+        JSValue target = args[0];
+        if (!(target instanceof JSObject) || !(args[1] instanceof JSObject handler)) {
+            return context.throwTypeError("Cannot create proxy with a non-object as target or handler");
+        }
+        // Create Proxy object
+        // Note: We don't set the proxy's internal prototype from the target.
+        // The proxy intercepts prototype operations via getPrototypeOf/setPrototypeOf traps.
+        return new JSProxy(context, target, handler);
     }
 }
